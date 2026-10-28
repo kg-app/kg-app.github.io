@@ -3,7 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sid's Notes</title>
+<title>Awesome Notes</title>
+<link rel="icon" type="image/svg+xml" href="logo.svg">
+<link rel="icon" type="image/x-icon" href="favicon.ico" sizes="any">
 <script>
   // apply saved theme before first paint to avoid a flash
   (function () {
@@ -45,8 +47,8 @@
     --on-ink: #fff;
     --sidebar-w: 260px;
     --related-w: 290px;
-    /* tag colours: ColorBrewer "Set2" (same in both themes). The pastels are under 3:1 on white, so dots/stripes get a thin dark rim (--tc-rim) */
-    --tc-teal: #66c2a5; --tc-orange: #fc8d62; --tc-blue: #8da0cb; --tc-pink: #e78ac3; --tc-green: #a6d854; --tc-amber: #ffd92f;
+    /* tag colours: ColorBrewer "Set3" subset (same in both themes). The pastels are under 3:1 on white, so dots/stripes get a thin dark rim (--tc-rim) */
+    --tc-teal: #8dd3c7; --tc-amber: #ffffb3; --tc-purple: #bebada; --tc-red: #fb8072; --tc-blue: #80b1d3; --tc-orange: #fdb462; --tc-green: #b3de69;
     --tc-rim: rgba(15, 23, 42, .35);
     color-scheme: light;
   }
@@ -178,6 +180,21 @@
   #avatar-btn.anon { background: var(--bg-subtle); color: var(--ink-2); }
 
   /* ---------- layout ---------- */
+  /* signed out: bare landing with an illustration; only the brand, Sign in, settings and avatar remain */
+  #landing { display: none; align-items: center; justify-content: center; padding: 24px; }
+  #landing-art { width: min(460px, 100%); height: auto; max-height: 55%; overflow: visible; }
+  #btn-signin { padding: 9px 28px; font-size: 14px; }
+  .lc { animation: lc-float 7s ease-in-out infinite; transform-box: fill-box; }
+  @keyframes lc-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
+  .ll { animation: ll-flow 3s linear infinite; }
+  @keyframes ll-flow { to { stroke-dashoffset: -18; } }
+  @media (prefers-reduced-motion: reduce) { .lc, .ll { animation: none; } }
+  body.signed-out #sidebar, body.signed-out #sidebar-resizer, body.signed-out #related-pane, body.signed-out #editor-pane,
+  body.signed-out #sidebar-toggle, body.signed-out .search-wrap, body.signed-out #related-toggle { display: none !important; }
+  body.signed-out #layout { display: block; }
+  body.signed-out #landing { display: flex; flex-direction: column; gap: 28px; height: 100%; }
+  body.signed-out #avatar-wrap { display: none; }
+  body.signed-out #topbar .brand { display: block; }
   #layout { position: relative; display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--related-w); height: calc(100vh - 52px); height: calc(100dvh - 52px); }
   #layout.no-related { grid-template-columns: var(--sidebar-w) minmax(0, 1fr); }
 
@@ -210,7 +227,8 @@
 
   /* tag colours: [data-tc] sets --tc; a note's left border is a stripe (one segment per distinct tag colour, max 3) */
   [data-tc="teal"] { --tc: var(--tc-teal); } [data-tc="orange"] { --tc: var(--tc-orange); } [data-tc="blue"] { --tc: var(--tc-blue); }
-  [data-tc="pink"] { --tc: var(--tc-pink); } [data-tc="green"] { --tc: var(--tc-green); } [data-tc="amber"] { --tc: var(--tc-amber); }
+  [data-tc="red"] { --tc: var(--tc-red); } [data-tc="green"] { --tc: var(--tc-green); } [data-tc="amber"] { --tc: var(--tc-amber); }
+  [data-tc="purple"] { --tc: var(--tc-purple); }
   .tag-chip[data-tc]::before, .tag-dot { content: ''; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--tc); box-shadow: 0 0 0 1px var(--tc-rim); margin: auto 6px auto 0; }
   .note-row.tagged::before { content: ''; position: absolute; left: 0; top: 5px; bottom: 5px; width: 4px; border-radius: 3px; background: var(--tc-stripe); box-shadow: 0 0 0 1px var(--tc-rim); pointer-events: none; }
   .md-tag { padding: 0 5px; border-radius: 4px; background: var(--bg-subtle); color: var(--ink-2); text-decoration: underline 2px var(--tc, transparent); text-underline-offset: 3px; font-size: .92em; cursor: pointer; }
@@ -251,6 +269,10 @@
   .sw[aria-checked="true"] svg.i { visibility: visible; }
   .sw:hover { transform: scale(1.12); }
   .sw:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+  .sw.custom { position: relative; background: conic-gradient(#fb8072, #fdb462, #ffffb3, #b3de69, #8dd3c7, #80b1d3, #bebada, #fb8072); }
+  .sw.custom[data-tc] { background: var(--tc); }
+  .sw.custom input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; border: 0; padding: 0; }
+  .sw.custom:focus-within { outline: 2px solid var(--focus); outline-offset: 3px; }
   .sw.none { background: transparent; border: 1.5px dashed var(--ink-mute); color: var(--ink-3); }
 
   .note-row {
@@ -329,6 +351,7 @@
   .mv-item { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-surface); color: var(--ink-2); font-size: 13px; cursor: pointer; }
   .mv-item:hover { background: var(--bg-subtle); }
   .mv-item[aria-current="true"] { background: var(--primary-pale); border-color: var(--line-strong); color: var(--accent-text); font-weight: 600; }
+  .mv-item:disabled { opacity: .45; cursor: not-allowed; }
   .btn-danger { color: var(--danger); border-color: var(--danger); background: var(--danger-pale); font-weight: 700; }
   .btn-danger:hover:not(:disabled) { border-color: var(--danger); }
 
@@ -514,7 +537,7 @@
 <div id="app" hidden>
   <div id="topbar">
     <button class="btn btn-icon" id="sidebar-toggle" onclick="toggleSidebar()" aria-label="Toggle note list">☰</button>
-    <div class="brand">Notes</div>
+    <div class="brand">Awesome Notes</div>
     <div class="search-wrap">
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
       <label class="sr-only" for="search">Search notes</label>
@@ -528,7 +551,6 @@
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.07 0l3-3a5 5 0 0 0-7.07-7.07l-1 1"/><path d="M14 11a5 5 0 0 0-7.07 0l-3 3a5 5 0 0 0 7.07 7.07l1-1"/></svg>
       <span class="label">Related</span><span class="count" id="related-count"></span>
     </button>
-    <button class="btn btn-sm btn-primary" id="btn-signin" onclick="openModal('auth-modal')">Sign in</button>
     <div class="menu-wrap" id="settings-wrap">
       <button id="settings-btn" onclick="toggleMenu(this)" aria-haspopup="menu" aria-expanded="false" aria-label="Settings" title="Settings"></button>
       <div class="menu" role="menu" hidden>
@@ -574,6 +596,10 @@
     </aside>
     <div id="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" aria-valuemin="200" aria-valuemax="480" tabindex="0" title="Drag to resize · double-click to reset"></div>
 
+    <div id="landing" hidden><svg id="landing-art" viewBox="0 0 480 320" role="img" aria-label="A network of linked notes"><g class="ll" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="3 6" stroke-linecap="round"><line x1="240" y1="160" x2="86.0" y2="70.0"/><line x1="240" y1="160" x2="398.0" y2="59.0"/><line x1="240" y1="160" x2="68.0" y2="225.0"/><line x1="240" y1="160" x2="418.0" y2="220.0"/><line x1="240" y1="160" x2="242.0" y2="275.0"/><line x1="240" y1="160" x2="210.0" y2="37.0"/><line x1="86" y1="70" x2="68" y2="225"/><line x1="398" y1="59" x2="418" y2="220"/><line x1="68" y1="225" x2="242" y2="275"/><line x1="418" y1="220" x2="242" y2="275"/></g><g class="lc" style="animation-delay:-0s"><rect x="40" y="40" width="92" height="60" rx="8" fill="var(--bg-surface)" stroke="var(--line-strong)" stroke-width="1.5"/><rect x="54" y="50" width="32" height="5" rx="3" fill="var(--tc-teal)"/><rect x="54" y="62" width="64" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="54" y="71" width="64" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="54" y="80" width="35" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/></g><g class="lc" style="animation-delay:-1.2s"><rect x="350" y="28" width="96" height="62" rx="8" fill="var(--bg-surface)" stroke="var(--line-strong)" stroke-width="1.5"/><rect x="364" y="38" width="34" height="5" rx="3" fill="var(--tc-purple)"/><rect x="364" y="50" width="68" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="364" y="59" width="68" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="364" y="68" width="37" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/></g><g class="lc" style="animation-delay:-2.1s"><rect x="24" y="196" width="88" height="58" rx="8" fill="var(--bg-surface)" stroke="var(--line-strong)" stroke-width="1.5"/><rect x="38" y="206" width="30" height="5" rx="3" fill="var(--tc-amber)"/><rect x="38" y="218" width="60" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="38" y="227" width="60" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="38" y="236" width="33" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/></g><g class="lc" style="animation-delay:-0.6s"><rect x="372" y="190" width="92" height="60" rx="8" fill="var(--bg-surface)" stroke="var(--line-strong)" stroke-width="1.5"/><rect x="386" y="200" width="32" height="5" rx="3" fill="var(--tc-red)"/><rect x="386" y="212" width="64" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="386" y="221" width="64" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="386" y="230" width="35" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/></g><g class="lc" style="animation-delay:-1.7s"><rect x="196" y="246" width="92" height="58" rx="8" fill="var(--bg-surface)" stroke="var(--line-strong)" stroke-width="1.5"/><rect x="210" y="256" width="32" height="5" rx="3" fill="var(--tc-green)"/><rect x="210" y="268" width="64" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="210" y="277" width="64" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="210" y="286" width="35" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/></g><g class="lc" style="animation-delay:-2.6s"><rect x="168" y="10" width="84" height="54" rx="8" fill="var(--bg-surface)" stroke="var(--line-strong)" stroke-width="1.5"/><rect x="182" y="20" width="28" height="5" rx="3" fill="var(--tc-blue)"/><rect x="182" y="32" width="56" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="182" y="41" width="56" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="182" y="50" width="31" height="3" rx="2" fill="var(--line-strong)" opacity=".55"/></g><g class="lc" style="animation-delay:-0.3s"><rect x="190" y="118" width="100" height="84" rx="10" fill="var(--bg-surface)" stroke="var(--line-strong)" stroke-width="1.5"/><rect x="204" y="132" width="36" height="6" rx="3" fill="var(--primary)"/><rect x="204" y="152" width="72" height="4" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="204" y="164" width="72" height="4" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="204" y="176" width="72" height="4" rx="2" fill="var(--line-strong)" opacity=".55"/><rect x="204" y="188" width="40" height="4" rx="2" fill="var(--line-strong)" opacity=".55"/></g></svg>
+      <button class="btn btn-primary" id="btn-signin" onclick="openModal('auth-modal')">Sign in</button>
+    </div>
+
     <main id="editor-pane" class="empty-state">
       <div>Select a note, or create a new one.</div>
     </main>
@@ -592,7 +618,7 @@
 </div>
 
 <div id="readonly-view" hidden>
-  <div id="ro-app">Sid's Notes</div>
+  <div id="ro-app">Awesome Notes</div>
   <span id="ro-badge">Read-only · shared note</span>
   <h1 id="ro-title" style="font-size:22px;margin-bottom:4px;"></h1>
   <div id="ro-meta"></div>
@@ -674,6 +700,7 @@ const ICONS = {
   x: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   gear: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
   tag: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L2 12V2h10l8.6 8.6a2 2 0 0 1 0 2.8z"/><circle cx="7" cy="7" r="1.5"/></svg>',
+  copy: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>',
   check: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
   spark: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M18 6l-2.5 2.5M8.5 15.5L6 18"/></svg>',
 };
@@ -754,8 +781,10 @@ function hideToast() { document.getElementById('toast').classList.remove('show',
 function openModal(id) {
   if (id === 'auth-modal') {
     document.getElementById('auth-fields').innerHTML =
-      '<input type="email" id="auth-email" placeholder="you@example.com" autocomplete="email" aria-label="Email">' +
-      '<input type="password" id="auth-password" placeholder="••••••••" autocomplete="current-password" aria-label="Password">';
+      '<input type="email" id="auth-email" placeholder="Email" autocomplete="username" aria-label="Email">' +
+      '<input type="password" id="auth-password" placeholder="Password" autocomplete="current-password" aria-label="Password">';
+    document.getElementById('auth-email').value = lsGet('notes-last-email') || ''; // only an address this app has signed in with before
+    const msg = document.getElementById('auth-msg'); msg.textContent = ''; msg.classList.remove('err');
   }
   document.getElementById(id).classList.add('open');
 }
@@ -816,20 +845,35 @@ document.addEventListener('keydown', e => {
 function signInWithGoogle() {
   auth.signInWithPopup(new firebase.auth.GoogleAuthProvider())
     .then(() => closeModal('auth-modal'))
-    .catch(e => showAuthMsg(e.message));
+    .catch(e => showAuthMsg(authErrorText(e)));
 }
 function signInWithEmail() {
   auth.signInWithEmailAndPassword(val('auth-email'), val('auth-password'))
     .then(() => closeModal('auth-modal'))
-    .catch(e => showAuthMsg(e.message));
+    .catch(e => showAuthMsg(authErrorText(e)));
 }
 function registerWithEmail() {
   auth.createUserWithEmailAndPassword(val('auth-email'), val('auth-password'))
     .then(() => closeModal('auth-modal'))
-    .catch(e => showAuthMsg(e.message));
+    .catch(e => showAuthMsg(authErrorText(e)));
 }
 function signOut() { auth.signOut(); }
 function val(id) { return document.getElementById(id).value.trim(); }
+function authErrorText(e) {
+  switch (e && e.code) {
+    case 'auth/invalid-credential': case 'auth/wrong-password': case 'auth/user-not-found': return 'Incorrect email or password.';
+    case 'auth/invalid-email': return 'Please enter a valid email address.';
+    case 'auth/missing-email': return 'Please enter your email address.';
+    case 'auth/missing-password': return 'Please enter your password.';
+    case 'auth/email-already-in-use': return 'An account with this email already exists. Try signing in.';
+    case 'auth/weak-password': return 'Choose a longer password (at least 6 characters).';
+    case 'auth/too-many-requests': return 'Too many attempts. Please wait a moment and try again.';
+    case 'auth/network-request-failed': return 'Network problem. Check your connection and try again.';
+    case 'auth/popup-closed-by-user': case 'auth/cancelled-popup-request': return '';
+    case 'auth/popup-blocked': return 'The sign-in window was blocked. Allow pop-ups and try again.';
+    default: return 'Something went wrong. Please try again.';
+  }
+}
 function showAuthMsg(m) { const el = document.getElementById('auth-msg'); el.textContent = m; el.classList.add('err'); }
 
 function renderAccount(user) {
@@ -845,12 +889,17 @@ function renderAccount(user) {
   document.getElementById('btn-signin').hidden = !!user;
 }
 
+const readOnlyShare = (() => { const q = new URLSearchParams(location.search); return !!(q.get('u') && q.get('n')); })();
 auth.onAuthStateChanged(async user => {
   document.getElementById('search').value = '';
   folders = [];
   onSearchInput();
   currentUser = user;
   renderAccount(user);
+  if (user && user.email) lsSet('notes-last-email', user.email);
+  document.body.classList.toggle('signed-out', !user);
+  if (!readOnlyShare) document.getElementById('app').hidden = false;
+  document.getElementById('landing').hidden = !!user;
   if (user) {
     await loadNotes();
   } else {
@@ -861,7 +910,7 @@ auth.onAuthStateChanged(async user => {
     semReset();
     renderNoteList();
     renderTagChips();
-    showEmptyEditor('Sign in to see your notes.');
+    showEmptyEditor('');
   }
 });
 
@@ -963,10 +1012,12 @@ function groupNotes(items) {
 
 /* ---------- tags: metadata tags + inline #tags, and tag colours ---------- */
 
-const TAG_COLORS = [['teal', 'Teal'], ['orange', 'Orange'], ['blue', 'Blue'], ['pink', 'Pink'], ['green', 'Green'], ['amber', 'Yellow']];
-const LEGACY_TAG_COLORS = { red: 'pink', purple: 'blue' }; // ids from the old nine-colour palette, mapped to the nearest remaining one (gray is dropped)
+const TAG_COLORS = [['teal', 'Teal'], ['amber', 'Yellow'], ['purple', 'Purple'], ['red', 'Red'], ['blue', 'Blue'], ['orange', 'Orange'], ['green', 'Green']];
+const LEGACY_TAG_COLORS = { pink: 'red' }; // id from the previous six-colour palette (gray from the older one is dropped)
 const TAG_COLOR_IDS = new Set(TAG_COLORS.map(c => c[0]));
-const DEFAULT_TAG_COLORS = { important: 'pink', revisit: 'pink', warning: 'orange', remember: 'orange' }; // first-run examples; edit or clear in Settings
+const HEX_COLOR = /^#[0-9a-f]{6}$/; // custom colours picked with the colour input
+const isTagColor = c => TAG_COLOR_IDS.has(c) || HEX_COLOR.test(c);
+const DEFAULT_TAG_COLORS = { important: 'red', revisit: 'red', warning: 'orange', remember: 'orange' }; // first-run examples; edit or clear in Settings
 let tagColors = { ...DEFAULT_TAG_COLORS }; // tag key (lower-case) -> colour id. One colour per tag; many tags can share a colour.
 
 function tagKey(t) { return String(t || '').trim().replace(/^#+/, '').toLowerCase(); }
@@ -1033,9 +1084,14 @@ function noteColors(n) { // distinct colours of a note's tags, in tag order
   effectiveTags(n).forEach(t => { const c = tagColorOf(t); if (c && !out.includes(c)) out.push(c); });
   return out;
 }
+function colorCss(c) { return HEX_COLOR.test(c) ? c : `var(--tc-${c})`; }
+function setTc(el, c) { // palette ids resolve through [data-tc] rules; custom hex values set --tc directly
+  el.dataset.tc = c;
+  if (HEX_COLOR.test(c)) el.style.setProperty('--tc', c);
+}
 function stripeGradient(colors) { // up to 3 hard-edged segments; var() keeps it in step with the theme
   const cs = colors.slice(0, 3), step = 100 / cs.length;
-  return 'linear-gradient(to bottom, ' + cs.map((c, i) => `var(--tc-${c}) ${(i * step).toFixed(2)}% ${((i + 1) * step).toFixed(2)}%`).join(', ') + ')';
+  return 'linear-gradient(to bottom, ' + cs.map((c, i) => `${colorCss(c)} ${(i * step).toFixed(2)}% ${((i + 1) * step).toFixed(2)}%`).join(', ') + ')';
 }
 
 /* ---- colour storage: localStorage per user, mirrored to users/{uid}/settings/tagColors (best effort) ---- */
@@ -1046,7 +1102,7 @@ let tcSyncWarned = false;
 
 function sanitizeTagColors(obj) {
   const out = {};
-  if (obj && typeof obj === 'object') Object.entries(obj).forEach(([k, v]) => { const key = tagKey(k); const id = LEGACY_TAG_COLORS[v] || v; if (key && TAG_COLOR_IDS.has(id)) out[key] = id; });
+  if (obj && typeof obj === 'object') Object.entries(obj).forEach(([k, v]) => { const key = tagKey(k); const id = LEGACY_TAG_COLORS[v] || v; if (key && isTagColor(id)) out[key] = id; });
   return out;
 }
 async function loadTagColors() {
@@ -1072,9 +1128,24 @@ async function syncTagColors(quiet) {
     if (!quiet && !tcSyncWarned) { tcSyncWarned = true; toast('Tag colors are saved on this device only. Deploy the updated firestore.rules to sync them.', { ms: 6000 }); }
   }
 }
+function customSwatch(key, name, cur) { // rainbow swatch that opens the native colour picker; shows the chosen colour when custom
+  const custom = HEX_COLOR.test(cur);
+  const l = document.createElement('label');
+  l.className = 'sw custom'; l.title = 'Custom color';
+  l.setAttribute('aria-checked', String(custom));
+  if (custom) setTc(l, cur);
+  const inp = document.createElement('input');
+  inp.type = 'color'; inp.value = custom ? cur : '#8dd3c7';
+  inp.setAttribute('aria-label', 'Custom color for #' + name);
+  inp.oninput = () => setTc(l, inp.value);
+  inp.onchange = () => { setTagColor(key, inp.value.toLowerCase()); renderTagColorsList({ key }); };
+  l.innerHTML = ICONS.check;
+  l.appendChild(inp);
+  return l;
+}
 function setTagColor(key, color) {
   if (!key) return;
-  if (color && TAG_COLOR_IDS.has(color)) tagColors[key] = color; else delete tagColors[key];
+  if (color && isTagColor(color)) tagColors[key] = color; else delete tagColors[key];
   if (currentUser) lsSet(tcStoreKey(currentUser.uid), JSON.stringify(tagColors));
   syncTagColors();
   refreshTagColorViews();
@@ -1110,7 +1181,7 @@ function renderTagChips() {
     chip.type = 'button';
     chip.className = 'tag-chip';
     const c = tagColors[key];
-    if (c) chip.dataset.tc = c;
+    if (c) setTc(chip, c);
     chip.setAttribute('aria-pressed', String(activeTagFilter === key));
     chip.textContent = name;
     chip.onclick = () => setTagFilter(key);
@@ -1196,7 +1267,7 @@ function renderTagColorsList(focus) {
     [...TAG_COLORS, ['', 'No color']].forEach(([id, text]) => {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'sw' + (id ? '' : ' none');
-      if (id) b.dataset.tc = id;
+      if (id) setTc(b, id);
       b.setAttribute('role', 'radio'); b.setAttribute('aria-checked', String(cur === id));
       b.setAttribute('aria-label', text); b.title = text;
       b.tabIndex = cur === id ? 0 : -1;
@@ -1210,9 +1281,10 @@ function renderTagColorsList(focus) {
         const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
         if (!step) return;
         e.preventDefault();
-        const all = [...sw.children];
+        const all = [...sw.querySelectorAll('button.sw')];
         all[(all.indexOf(b) + step + all.length) % all.length].click();
       };
+      if (!id) sw.appendChild(customSwatch(key, name, cur));
       sw.appendChild(b);
     });
     row.append(nm, sw);
@@ -1220,7 +1292,7 @@ function renderTagColorsList(focus) {
   });
   if (focus) {
     const b = list.querySelector(`.tcp-row[data-key="${CSS.escape(focus.key)}"] .sw[aria-checked="true"]`);
-    if (b) b.focus();
+    if (b) (b.querySelector('input') || b).focus();
   }
 }
 document.addEventListener('mousedown', e => {
@@ -1289,33 +1361,74 @@ try { JSON.parse(lsGet('notes-collapsed-groups') || '[]').forEach(id => collapse
 function saveCollapsed() { lsSet('notes-collapsed-groups', JSON.stringify([...collapsedFolders])); }
 function foldersCol(uid) { return db.collection('users').doc(uid).collection('folders'); }
 function folderById(id) { return id ? folders.find(f => f.id === id) || null : null; }
+const MAX_GROUP_DEPTH = 4; // groups nest at most this deep (a top-level group is depth 1)
 function noteFolder(n) { return folderById(n.folderId); } // a folderId pointing at a missing group counts as ungrouped
 function cleanGroupName(s) { return String(s || '').replace(/\s+/g, ' ').trim().slice(0, 60); }
 function cmpFolders(a, b) { return (a.order - b.order) || a.name.localeCompare(b.name); }
+// groups form a tree through parentId (null = top level); `order` ranks siblings only
+function normalizeFolders() { // a missing parent, self-parent or cycle (never written by this app) falls back to top level
+  const ids = new Set(folders.map(f => f.id));
+  folders.forEach(f => { if (f.parentId && (f.parentId === f.id || !ids.has(f.parentId))) f.parentId = null; });
+  folders.forEach(f => {
+    const seen = new Set([f.id]);
+    for (let p = f.parentId; p; p = (folderById(p) || {}).parentId) { if (seen.has(p)) { f.parentId = null; break; } seen.add(p); }
+  });
+}
+function folderDepth(id) { let d = 0; const seen = new Set(); while (id && !seen.has(id)) { seen.add(id); d++; id = (folderById(id) || {}).parentId; } return d; }
+function folderHeight(id) { const kids = folders.filter(f => f.parentId === id); return kids.length ? 1 + Math.max(...kids.map(k => folderHeight(k.id))) : 0; }
+function descendantIds(id) {
+  const out = new Set();
+  const walk = p => folders.forEach(f => { if (f.parentId === p && !out.has(f.id)) { out.add(f.id); walk(f.id); } });
+  walk(id);
+  return out;
+}
+function canNest(id, newParentId) { // can group `id` (with everything under it) live inside `newParentId` (null = top level)?
+  if (!newParentId) return true;
+  if (newParentId === id || descendantIds(id).has(newParentId)) return false;
+  return folderDepth(newParentId) + 1 + folderHeight(id) <= MAX_GROUP_DEPTH;
+}
+function folderPath(id) { const out = []; for (let f = folderById(id); f && out.length < 10; f = folderById(f.parentId)) out.unshift(f.name); return out.join(' / '); }
+function folderTree() { // [{ folder, depth }] depth-first, siblings in display order (depth 0 = top level)
+  const out = [];
+  const walk = (p, d) => folders.filter(f => f.parentId === p).sort(cmpFolders).forEach(f => { out.push({ folder: f, depth: d }); walk(f.id, d + 1); });
+  walk(null, 0);
+  return out;
+}
+function folderCollapsed(id) { // the group, or any group above it, is collapsed
+  for (let i = 0; id && i < 10; i++) { if (collapsedFolders.has(id)) return true; id = (folderById(id) || {}).parentId; }
+  return false;
+}
+function revealFolder(id) { // expand a group and everything above it
+  let changed = false;
+  for (let i = 0; id && i < 10; i++) { if (collapsedFolders.delete(id)) changed = true; id = (folderById(id) || {}).parentId; }
+  if (changed) saveCollapsed();
+}
 function rulesHint(err) { return err && err.code === 'permission-denied' ? ' — deploy the updated firestore.rules (firebase deploy --only firestore:rules)' : ''; }
 
-// items: notes already filtered and sorted newest first. Pinned notes leave their group; a group's count includes them.
+// items: notes already filtered and sorted newest first. Pinned notes leave their group; a group's total counts its own
+// notes (pinned included) plus everything in its subgroups. Returns the group tree: { folder, notes, children, total }.
 function layoutNotes(items, flds) {
   const ids = new Set(flds.map(f => f.id));
   const rest = items.filter(n => !n.pinned);
+  const build = f => {
+    const children = flds.filter(c => c.parentId === f.id).sort(cmpFolders).map(build);
+    return {
+      folder: f, children,
+      notes: rest.filter(n => n.folderId === f.id),
+      total: items.filter(n => n.folderId === f.id).length + children.reduce((t, c) => t + c.total, 0),
+    };
+  };
   return {
     pinned: items.filter(n => n.pinned),
-    groups: flds.map(f => ({ folder: f, notes: rest.filter(n => n.folderId === f.id), total: items.filter(n => n.folderId === f.id).length })),
+    groups: flds.filter(f => !f.parentId || !ids.has(f.parentId)).sort(cmpFolders).map(build),
     ungrouped: rest.filter(n => !n.folderId || !ids.has(n.folderId)),
   };
 }
-// ids in their new order after moving `dragId` before / after `targetId`
-function reorderIds(ids, dragId, targetId, after) {
-  if (dragId === targetId || !ids.includes(dragId) || !ids.includes(targetId)) return ids.slice();
-  const rest = ids.filter(id => id !== dragId);
-  rest.splice(rest.indexOf(targetId) + (after ? 1 : 0), 0, dragId);
-  return rest;
-}
-
 async function loadFolders() {
   try {
     const snap = await foldersCol(currentUser.uid).get();
-    folders = snap.docs.map(d => ({ id: d.id, name: cleanGroupName(d.data().name) || 'Untitled group', order: Number(d.data().order) || 0 })).sort(cmpFolders);
+    folders = snap.docs.map(d => ({ id: d.id, name: cleanGroupName(d.data().name) || 'Untitled group', order: Number(d.data().order) || 0, parentId: d.data().parentId || null })).sort(cmpFolders);
+    normalizeFolders();
   } catch (err) {
     console.error('loadFolders failed:', err.code, err.message);
     folders = [];
@@ -1323,22 +1436,25 @@ async function loadFolders() {
   }
 }
 
-async function createFolder(rawName) {
+async function createFolder(rawName, parentId = null) {
   if (!currentUser) { openModal('auth-modal'); return null; }
   const name = cleanGroupName(rawName);
   if (!name) return null;
+  if (parentId && (!folderById(parentId) || folderDepth(parentId) >= MAX_GROUP_DEPTH)) { toast(`Groups can be nested ${MAX_GROUP_DEPTH} levels deep at most`); return null; }
+  parentId = parentId || null;
   const ref = foldersCol(currentUser.uid).doc();
   const order = folders.reduce((m, f) => Math.max(m, f.order), 0) + 1;
   try {
-    await ref.set({ name, order, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
+    await ref.set({ name, order, parentId, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
   } catch (err) {
     console.error('createFolder failed:', err.code, err.message);
     toast(`Couldn't create group: ${err.code || err.message}${rulesHint(err)}`, { ms: 9000 });
     return null;
   }
-  const f = { id: ref.id, name, order };
+  const f = { id: ref.id, name, order, parentId };
   folders.push(f);
   folders.sort(cmpFolders);
+  if (parentId) revealFolder(parentId);
   renderNoteList();
   return f;
 }
@@ -1359,15 +1475,24 @@ async function renameFolder(id, rawName) {
   }
 }
 
-// Deleting a group never deletes notes: its notes become ungrouped (the caller has already shown the warning)
+// Deleting a group never deletes notes: its notes and subgroups move up into its parent (the top level / Ungrouped
+// when it has none). The caller has already shown the warning.
 async function deleteFolder(id) {
   const f = folderById(id);
   if (!f || !currentUser) return;
+  const parentId = f.parentId || null;
   const members = notes.filter(n => n.folderId === id);
+  const kids = folders.filter(c => c.parentId === id).sort(cmpFolders);
+  let next = folders.filter(x => x.parentId === parentId && x.id !== id).reduce((m, x) => Math.max(m, x.order), 0);
+  const kidOrders = new Map(kids.map(k => [k.id, ++next])); // reparented groups go after the new siblings, in their old order
+  const ops = [
+    ...members.map(n => [notesCol(currentUser.uid).doc(n.id), { folderId: parentId }]), // updatedAt untouched
+    ...kids.map(k => [foldersCol(currentUser.uid).doc(k.id), { parentId, order: kidOrders.get(k.id) }]),
+  ];
   try {
-    for (let i = 0; i < members.length; i += 400) {
+    for (let i = 0; i < ops.length; i += 400) {
       const batch = db.batch();
-      members.slice(i, i + 400).forEach(n => batch.update(notesCol(currentUser.uid).doc(n.id), { folderId: null })); // updatedAt untouched
+      ops.slice(i, i + 400).forEach(([ref, data]) => batch.update(ref, data));
       await batch.commit();
     }
     await foldersCol(currentUser.uid).doc(id).delete();
@@ -1376,28 +1501,43 @@ async function deleteFolder(id) {
     toast(`Couldn't delete group: ${err.code || err.message}`);
     return;
   }
-  members.forEach(n => { n.folderId = null; });
-  folders = folders.filter(x => x.id !== id);
+  members.forEach(n => { n.folderId = parentId; });
+  kids.forEach(k => { k.parentId = parentId; k.order = kidOrders.get(k.id); });
+  folders = folders.filter(x => x.id !== id).sort(cmpFolders);
   collapsedFolders.delete(id); saveCollapsed();
   renderNoteList();
-  toast(`Deleted group “${f.name}”` + (members.length ? ` · ${members.length} note${members.length === 1 ? '' : 's'} ungrouped` : ''));
+  const bits = [];
+  if (members.length) bits.push(`${members.length} note${members.length === 1 ? '' : 's'}`);
+  if (kids.length) bits.push(`${kids.length} subgroup${kids.length === 1 ? '' : 's'}`);
+  toast(`Deleted group “${f.name}”` + (bits.length ? ` · ${bits.join(' and ')} moved up` : ''));
 }
 
-async function moveFolder(dragId, targetId, after) {
-  const ids = reorderIds(folders.map(f => f.id), dragId, targetId, after);
-  const before = folders.map(f => [f, f.order]);
-  folders = ids.map((id, i) => { const f = folderById(id); f.order = i + 1; return f; });
+// Move a group before / after / inside `targetId`, or (pos 'root') to the end of the top level. Only the groups whose
+// parent or order changed are written.
+async function moveFolder(dragId, targetId, pos) {
+  const drag = folderById(dragId), target = folderById(targetId);
+  if (!drag || !currentUser || (pos !== 'root' && (!target || targetId === dragId))) return;
+  const newParent = pos === 'root' ? null : pos === 'inside' ? targetId : target.parentId || null;
+  if (!canNest(dragId, newParent)) { toast(`Groups can be nested ${MAX_GROUP_DEPTH} levels deep at most`); return; }
+  const sibs = folders.filter(f => (f.parentId || null) === newParent && f.id !== dragId).sort(cmpFolders).map(f => f.id);
+  const at = pos === 'root' || pos === 'inside' ? sibs.length : sibs.indexOf(targetId) + (pos === 'after' ? 1 : 0);
+  sibs.splice(at, 0, dragId);
+  const before = folders.map(f => [f, f.order, f.parentId || null]);
+  drag.parentId = newParent;
+  sibs.forEach((id, i) => { folderById(id).order = i + 1; });
+  folders.sort(cmpFolders);
+  if (newParent) revealFolder(newParent);
   renderNoteList();
   try {
     const batch = db.batch();
-    before.forEach(([f, o]) => { if (f.order !== o) batch.update(foldersCol(currentUser.uid).doc(f.id), { order: f.order }); });
+    before.forEach(([f, o, p]) => { if (f.order !== o || (f.parentId || null) !== p) batch.update(foldersCol(currentUser.uid).doc(f.id), { order: f.order, parentId: f.parentId || null }); });
     await batch.commit();
   } catch (err) {
     console.error('moveFolder failed:', err.code, err.message);
-    before.forEach(([f, o]) => { f.order = o; });
+    before.forEach(([f, o, p]) => { f.order = o; f.parentId = p; });
     folders.sort(cmpFolders);
     renderNoteList();
-    toast(`Couldn't reorder groups: ${err.code || err.message}`);
+    toast(`Couldn't move group: ${err.code || err.message}`);
   }
 }
 
@@ -1408,8 +1548,9 @@ async function setNotesFolder(ids, folderId) {
   if (!moving.length || !currentUser) return;
   const prev = new Map(moving.map(n => [n, n.folderId || null]));
   moving.forEach(n => { n.folderId = folderId; });
-  const key = folderById(folderId) ? folderId : UNGROUPED; // keep the open note visible after moving it
-  if (collapsedFolders.has(key) && moving.some(n => n.id === activeNoteId)) { collapsedFolders.delete(key); saveCollapsed(); }
+  if (moving.some(n => n.id === activeNoteId)) { // keep the open note visible after moving it
+    if (folderById(folderId)) revealFolder(folderId); else if (collapsedFolders.delete(UNGROUPED)) saveCollapsed();
+  }
   renderNoteList();
   const f = folderById(folderId), where = f ? `“${f.name}”` : 'Ungrouped';
   toast(moving.length === 1 ? `Moved to ${where}` : `Moved ${moving.length} notes to ${where}`);
@@ -1440,8 +1581,8 @@ function isUngroupedHidden(n) { // in the Ungrouped section while it is collapse
 }
 function toggleFolder(id) {
   if (collapsedFolders.has(id)) collapsedFolders.delete(id); else collapsedFolders.add(id);
-  notes.forEach(n => { if (n.folderId === id && !n.pinned) selectedIds.delete(n.id); }); // collapsed notes can't stay selected
   saveCollapsed();
+  notes.forEach(n => { if (n.folderId && !n.pinned && folderCollapsed(n.folderId)) selectedIds.delete(n.id); }); // collapsed notes can't stay selected
   renderNoteList();
   const t = document.querySelector(`.grp[data-id="${id}"] .grp-toggle`);
   if (t) t.focus();
@@ -1462,6 +1603,8 @@ function openGroupModal(o) {
     b.type = 'button'; b.className = 'mv-item';
     if (it.current) b.setAttribute('aria-current', 'true');
     b.innerHTML = it.icon || '';
+    if (it.indent) b.style.paddingLeft = (10 + it.indent * 16) + 'px';
+    if (it.disabled) { b.disabled = true; b.title = it.disabled; }
     const s = document.createElement('span'); s.textContent = it.label; b.appendChild(s);
     b.onclick = () => { closeGroupModal(); it.onPick(); };
     list.appendChild(b);
@@ -1486,11 +1629,12 @@ document.addEventListener('keydown', e => {
   else if (e.key === 'Enter' && e.target.id === 'gm-input') { e.preventDefault(); submitGroupModal(); }
 });
 
-function newGroupPrompt(then) {
+function newGroupPrompt(then, parentId) {
   if (!currentUser) { openModal('auth-modal'); return; }
+  parentId = typeof parentId === 'string' && folderById(parentId) ? parentId : null; // ignores click events
   openGroupModal({
-    title: 'New group', input: { placeholder: 'Group name' }, okLabel: 'Create group',
-    onOk: async name => { const f = await createFolder(name); if (f && typeof then === 'function') await then(f); },
+    title: parentId ? `New subgroup in “${folderById(parentId).name}”` : 'New group', input: { placeholder: 'Group name' }, okLabel: 'Create group',
+    onOk: async name => { const f = await createFolder(name, parentId); if (f && typeof then === 'function') await then(f); },
   });
 }
 function renameGroupPrompt(id) {
@@ -1501,13 +1645,28 @@ function renameGroupPrompt(id) {
 function deleteGroupPrompt(id) {
   const f = folderById(id);
   if (!f) return;
-  const n = notes.filter(x => x.folderId === id).length;
+  const n = notes.filter(x => x.folderId === id).length, c = folders.filter(x => x.parentId === id).length;
+  const parent = folderById(f.parentId);
+  const items = [n && `${n} note${n === 1 ? '' : 's'}`, c && `${c} subgroup${c === 1 ? '' : 's'}`].filter(Boolean).join(' and ');
   openGroupModal({
     title: `Delete group “${f.name}”?`,
-    message: n
-      ? `This group has ${n} note${n === 1 ? '' : 's'}. Deleting it moves ${n === 1 ? 'that note' : 'them'} to Ungrouped. The notes themselves are not deleted.`
+    message: items
+      ? `This group has ${items}. Deleting it moves ${n + c === 1 ? 'that item' : 'them'} up ` + (parent ? `into “${parent.name}”` : `(notes to Ungrouped, subgroups to the top level)`) + '. The notes themselves are not deleted.'
       : 'This group is empty. Only the group will be deleted.',
     okLabel: 'Delete group', danger: true, onOk: () => deleteFolder(id),
+  });
+}
+function moveGroupPrompt(id) { // keyboard / touch alternative to dragging a group
+  const f = folderById(id);
+  if (!f) return;
+  const gone = descendantIds(id);
+  const entry = (label, parentId, indent, icon) => {
+    const same = (f.parentId || null) === parentId;
+    return { label, icon, indent, current: same, disabled: !canNest(id, parentId) ? (gone.has(parentId) || parentId === id ? 'Inside itself' : `Too deep (max ${MAX_GROUP_DEPTH} levels)`) : '', onPick: () => { if (!same) moveFolder(id, parentId, parentId ? 'inside' : 'root'); } };
+  };
+  openGroupModal({
+    title: `Move “${f.name}” to`,
+    list: [entry('Top level', null, 0, ICONS.x), ...folderTree().filter(t => t.folder.id !== id).map(t => entry(t.folder.name, t.folder.id, t.depth + 1, ICONS.folder))],
   });
 }
 function openMoveModal(ids) {
@@ -1520,7 +1679,7 @@ function openMoveModal(ids) {
     title: ns.length > 1 ? `Move ${ns.length} notes to group` : 'Move to group',
     list: [
       { label: 'Ungrouped', icon: ICONS.x, current: same && cur(null), onPick: () => setNotesFolder(ids, null) },
-      ...folders.map(f => ({ label: f.name, icon: ICONS.folder, current: same && cur(f.id), onPick: () => setNotesFolder(ids, f.id) })),
+      ...folderTree().map(t => ({ label: t.folder.name, icon: ICONS.folder, indent: t.depth, current: same && cur(t.folder.id), onPick: () => setNotesFolder(ids, t.folder.id) })),
       { label: 'New group…', icon: ICONS.plus, onPick: () => newGroupPrompt(f => setNotesFolder(ids, f.id)) },
     ],
   });
@@ -1535,9 +1694,10 @@ function renderNewNoteMenu() {
   head.className = 'menu-head';
   head.textContent = folders.length ? 'New note in…' : 'No groups yet';
   m.appendChild(head);
-  folders.forEach(f => {
+  folderTree().forEach(({ folder: f, depth }) => {
     const b = document.createElement('button');
     b.type = 'button'; b.className = 'menu-item'; b.setAttribute('role', 'menuitem');
+    if (depth) b.style.paddingLeft = (10 + depth * 14) + 'px';
     b.innerHTML = ICONS.folder;
     const s = document.createElement('span'); s.className = 'nm'; s.textContent = f.name; b.appendChild(s);
     b.onclick = () => { closeMenus(); createNewNote(f.id); };
@@ -1580,7 +1740,17 @@ function startDrag(e, el, item) {
 }
 (function setupDnD() {
   const list = document.getElementById('note-list');
-  const isAfter = (grp, y) => { const r = grp.querySelector('.grp-head').getBoundingClientRect(); return y > r.top + r.height / 2; };
+  // a dragged group dropped on a header: top quarter = before, bottom quarter = after, otherwise (or on its body) = inside
+  const dropPos = (grp, y) => {
+    const r = grp.querySelector(':scope > .grp-head').getBoundingClientRect();
+    if (y > r.bottom) return 'inside';
+    const t = (y - r.top) / r.height;
+    return t < .25 ? 'before' : t > .75 ? 'after' : 'inside';
+  };
+  const dropOk = (grp, pos) => {
+    const target = folderById(grp.dataset.id);
+    return !!target && target.id !== dragItem.id && canNest(dragItem.id, pos === 'inside' ? target.id : target.parentId || null);
+  };
   list.addEventListener('dragover', e => {
     if (!dragItem) return;
     const grp = e.target.closest('.grp'), zone = e.target.closest('.ungrouped');
@@ -1590,9 +1760,14 @@ function startDrag(e, el, item) {
       if (!t) return; // not a drop target (e.g. the Pinned section)
       e.preventDefault(); e.dataTransfer.dropEffect = 'move';
       t.classList.add('drop-target');
-    } else if (grp && grp.dataset.id !== dragItem.id) {
+    } else if (grp) {
+      const pos = dropPos(grp, e.clientY);
+      if (!dropOk(grp, pos)) return;
       e.preventDefault(); e.dataTransfer.dropEffect = 'move';
-      grp.classList.add(isAfter(grp, e.clientY) ? 'drop-after' : 'drop-before');
+      grp.classList.add(pos === 'inside' ? 'drop-target' : 'drop-' + pos);
+    } else if (zone) { // a group dropped on the Ungrouped area goes to the end of the top level
+      e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+      zone.classList.add('drop-target');
     }
   });
   list.addEventListener('dragleave', e => { if (!list.contains(e.relatedTarget)) clearDropMarks(); });
@@ -1600,10 +1775,11 @@ function startDrag(e, el, item) {
     if (!dragItem) return;
     e.preventDefault();
     const item = dragItem, grp = e.target.closest('.grp'), zone = e.target.closest('.ungrouped');
-    const after = grp ? isAfter(grp, e.clientY) : false;
+    const pos = grp ? dropPos(grp, e.clientY) : null;
     endDrag();
     if (item.type === 'note' && (grp || zone)) { selectedIds.clear(); setNotesFolder(item.ids, grp ? grp.dataset.id : null); }
-    else if (grp) moveFolder(item.id, grp.dataset.id, after);
+    else if (item.type === 'group' && grp) moveFolder(item.id, grp.dataset.id, pos);
+    else if (item.type === 'group' && zone) moveFolder(item.id, null, 'root');
   });
 })();
 
@@ -1623,7 +1799,7 @@ function noteRow(n, { terms = [], pinned = false, showFolder = false } = {}) {
   const f = showFolder ? noteFolder(n) : null;
   row.innerHTML =
     `<span class="r1">${pinned ? `<span class="pin-btn" role="button" tabindex="0" title="Unpin" aria-label="Unpin note">${ICONS.pin.replace('class="i"', 'class="i p"')}${ICONS.x}</span>` : ''}<span class="t">${highlight(displayTitle(n), terms)}</span>` +
-    (f ? `<span class="g" title="Group: ${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>` : '') +
+    (f ? `<span class="g" title="Group: ${escapeHtml(folderPath(f.id))}">${escapeHtml(f.name)}</span>` : '') +
     `<span class="d">${escapeHtml(formatListDate(noteDate(n)))}</span></span>` +
     (snippet ? `<span class="s">${snippet}</span>` : `<span class="s none">${n.content && n.content.trim() ? '' : 'Empty note'}</span>`) +
     (tagNames.length ? `<span class="sr-only">Tags: ${escapeHtml(tagNames.join(', '))}</span>` : '');
@@ -1658,7 +1834,7 @@ function groupBlock(g, terms) {
   const tog = document.createElement('button');
   tog.type = 'button'; tog.className = 'grp-toggle';
   tog.setAttribute('aria-expanded', String(open));
-  tog.setAttribute('aria-label', `${f.name}, ${g.total} note${g.total === 1 ? '' : 's'}`);
+  tog.setAttribute('aria-label', `${f.name}, ${g.total} note${g.total === 1 ? '' : 's'}` + (g.children.length ? ` in ${g.children.length} subgroup${g.children.length === 1 ? '' : 's'}` : ''));
   tog.innerHTML = ICONS.chev.replace('class="i"', 'class="i chev"') + ICONS.folder.replace('class="i"', 'class="i fi"');
   const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = f.name;
   const cnt = document.createElement('span'); cnt.className = 'cnt'; cnt.textContent = g.total;
@@ -1674,15 +1850,21 @@ function groupBlock(g, terms) {
     `<button type="button" class="grp-act" onclick="toggleMenu(this)" aria-haspopup="menu" aria-expanded="false" aria-label="Group actions" title="Group actions">${ICONS.more}</button>` +
     `<div class="menu" role="menu" hidden>` +
     `<button type="button" class="menu-item" role="menuitem" data-act="rename">${ICONS.edit}Rename group</button>` +
+    (folderDepth(f.id) < MAX_GROUP_DEPTH ? `<button type="button" class="menu-item" role="menuitem" data-act="sub">${ICONS.plus}New subgroup…</button>` : '') +
+    `<button type="button" class="menu-item" role="menuitem" data-act="move">${ICONS.folder}Move group to…</button>` +
     `<div class="menu-sep"></div>` +
     `<button type="button" class="menu-item danger" role="menuitem" data-act="delete">${ICONS.trash}Delete group…</button></div>`;
   wrap.querySelector('[data-act=rename]').onclick = () => { closeMenus(); renameGroupPrompt(f.id); };
+  const subBtn = wrap.querySelector('[data-act=sub]');
+  if (subBtn) subBtn.onclick = () => { closeMenus(); newGroupPrompt(null, f.id); };
+  wrap.querySelector('[data-act=move]').onclick = () => { closeMenus(); moveGroupPrompt(f.id); };
   wrap.querySelector('[data-act=delete]').onclick = () => { closeMenus(); deleteGroupPrompt(f.id); };
   head.append(tog, add, wrap);
   const body = document.createElement('div');
   body.className = 'grp-body';
-  if (g.notes.length) g.notes.forEach(n => body.appendChild(noteRow(n, { terms })));
-  else body.innerHTML = `<div class="grp-empty">${g.total ? 'Only pinned notes here.' : 'Empty. Drag notes here, or use +.'}</div>`;
+  g.children.forEach(c => body.appendChild(groupBlock(c, terms)));
+  g.notes.forEach(n => body.appendChild(noteRow(n, { terms })));
+  if (!g.children.length && !g.notes.length) body.innerHTML = `<div class="grp-empty">${g.total ? 'Only pinned notes here.' : 'Empty. Drag notes here, or use +.'}</div>`;
   el.append(head, body);
   return el;
 }
@@ -1705,7 +1887,7 @@ function renderNoteListInner() {
     .sort((a, b) => (noteDate(b) || 0) - (noteDate(a) || 0));
   { // drop selected ids that no longer show (deleted, filtered out, in a collapsed group)
     const shown = new Set(items.map(n => n.id));
-    if (!terms.length && !activeTagFilter) notes.forEach(n => { if ((n.folderId && !n.pinned && collapsedFolders.has(n.folderId)) || isUngroupedHidden(n)) shown.delete(n.id); });
+    if (!terms.length && !activeTagFilter) notes.forEach(n => { if ((n.folderId && !n.pinned && folderCollapsed(n.folderId)) || isUngroupedHidden(n)) shown.delete(n.id); });
     [...selectedIds].forEach(id => { if (!shown.has(id)) selectedIds.delete(id); });
     const bar = document.getElementById('sel-bar');
     bar.hidden = !isMulti();
@@ -1883,7 +2065,7 @@ function openNote(id, opts = {}) {
   const n = notes.find(n => n.id === id);
   if (!n) return;
   selectedIds.clear(); selAnchor = id;
-  if (n.folderId && !n.pinned && collapsedFolders.has(n.folderId)) { collapsedFolders.delete(n.folderId); saveCollapsed(); } // reveal it in its group
+  if (n.folderId && !n.pinned) revealFolder(n.folderId); // reveal it in its group (and the groups above)
   if (isUngroupedHidden(n)) { collapsedFolders.delete(UNGROUPED); saveCollapsed(); } // ...or in the Ungrouped section
   if (dirty && activeNoteId && activeNoteId !== id) saveActiveNote(); // flush edits to the note we're leaving
   activeNoteId = id;
@@ -1954,6 +2136,15 @@ async function saveActiveNote() {
 }
 window.addEventListener('pagehide', () => { if (dirty) saveActiveNote(); });
 
+function deleteNotePrompt() {
+  const note = notes.find(n => n.id === activeNoteId);
+  if (!note) return;
+  openGroupModal({
+    title: `Delete “${displayTitle(activeNote || note)}”?`,
+    message: 'This note and any files attached to it will be deleted. You will have a few seconds to undo; after that it cannot be recovered.',
+    okLabel: 'Delete note', danger: true, onOk: () => deleteActiveNote(),
+  });
+}
 // Delete is deferred: the note disappears at once, and the Firestore/Storage delete only runs when the undo window closes.
 function deleteActiveNote() {
   if (!activeNoteId) return;
@@ -2062,6 +2253,7 @@ function renderEditor() {
         <div class="seg" role="group" aria-label="View mode">${modeBtn('edit', 'Edit')}${modeBtn('split', 'Split')}${modeBtn('preview', 'Preview')}</div>
         <span id="save-status" data-state="saved" aria-live="polite">Saved</span>
         <button class="btn btn-sm" id="vis-btn" onclick="toggleVisibility()"></button>
+        <button class="btn btn-sm" id="copy-preview-btn" onclick="copyPreview()" title="Copy the rendered note to the clipboard">${ICONS.copy}Copy</button>
         <button class="btn btn-sm" onclick="shareNote()">Share ↗</button>
         <div class="menu-wrap">
           <button class="btn btn-icon btn-sm" onclick="toggleMenu(this)" aria-haspopup="menu" aria-expanded="false" aria-label="More actions" title="More actions">${ICONS.more}</button>
@@ -2070,7 +2262,7 @@ function renderEditor() {
             <button class="menu-item" role="menuitem" id="menu-move" onclick="closeMenus(); openMoveModal()">${ICONS.folder}Move to group…</button>
             <button class="menu-item" role="menuitem" id="menu-copy" onclick="closeMenus(); copyShareLink()">${ICONS.link}Copy share link</button>
             <div class="menu-sep"></div>
-            <button class="menu-item danger" role="menuitem" onclick="closeMenus(); deleteActiveNote()">${ICONS.trash}Delete note</button>
+            <button class="menu-item danger" role="menuitem" onclick="closeMenus(); deleteNotePrompt()">${ICONS.trash}Delete note</button>
           </div>
         </div>
       </div>
@@ -2119,7 +2311,7 @@ function renderTagsRow() {
     const pill = document.createElement('span');
     pill.className = 'tag-pill';
     const c = tagColorOf(t);
-    if (c) pill.dataset.tc = c;
+    if (c) setTc(pill, c);
     pill.innerHTML = `${escapeHtml(t)} <button aria-label="Remove tag ${escapeHtml(t)}">✕</button>`;
     pill.querySelector('button').onclick = () => { activeNote.tags.splice(i, 1); renderTagsRow(); scheduleSave(); };
     el.appendChild(pill);
@@ -2133,7 +2325,7 @@ function renderTagsRow() {
     pill.className = 'tag-pill inline';
     pill.title = 'From #' + t + ' in the note text';
     const c = tagColorOf(t);
-    if (c) pill.dataset.tc = c;
+    if (c) setTc(pill, c);
     pill.textContent = '#' + t;
     el.appendChild(pill);
   });
@@ -2271,7 +2463,7 @@ function decorateInlineTags(root) {
       const key = name.toLowerCase();
       span.className = 'md-tag';
       span.dataset.tag = key;
-      if (tagColors[key]) span.dataset.tc = tagColors[key];
+      if (tagColors[key]) setTc(span, tagColors[key]);
       span.setAttribute('role', 'button');
       span.tabIndex = 0;
       span.title = 'Show notes tagged #' + name;
@@ -3091,6 +3283,35 @@ async function shareNote() {
   if (!activeNote.public) await setPublic(true);
   copyShareLink();
 }
+async function copyPreview() { // rich text (pastes formatted into docs/email) plus a plain-text fallback
+  const src = document.getElementById('md-preview');
+  if (!src) return;
+  const html = src.innerHTML;
+  const tmp = document.createElement('div');
+  tmp.style.cssText = 'position:fixed;left:-9999px;top:0;width:600px';
+  tmp.innerHTML = html;
+  document.body.appendChild(tmp);
+  const text = tmp.innerText.trim();
+  tmp.remove();
+  const btn = document.getElementById('copy-preview-btn');
+  const done = ok => {
+    toast(ok ? 'Copied to clipboard' : "Couldn't copy to the clipboard");
+    if (ok && btn) { btn.innerHTML = ICONS.check + 'Copied'; setTimeout(() => { if (btn.isConnected) btn.innerHTML = ICONS.copy + 'Copy'; }, 1500); }
+  };
+  try {
+    if (window.ClipboardItem) {
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob([text], { type: 'text/plain' }),
+      })]);
+    } else {
+      await navigator.clipboard.writeText(text);
+    }
+    done(true);
+  } catch (e) {
+    try { await navigator.clipboard.writeText(text); done(true); } catch (e2) { done(false); }
+  }
+}
 function copyShareLink() {
   navigator.clipboard.writeText(shareUrl()).then(() => toast('View-only link copied to clipboard'), () => toast(shareUrl(), { ms: 6000 }));
 }
@@ -3154,8 +3375,7 @@ async function initReadOnlyView(uid, noteId) {
   if (u && n) {
     initReadOnlyView(u, n);
   } else {
-    document.getElementById('app').hidden = false;
-    renderAccount(null);
+    renderAccount(null); // #app is revealed by the first auth callback, so neither layout flashes
     applyTheme(document.documentElement.getAttribute('data-theme'));
   }
 })();
