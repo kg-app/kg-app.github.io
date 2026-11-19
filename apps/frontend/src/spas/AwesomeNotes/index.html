@@ -222,6 +222,7 @@
     display: inline-flex; font-size: 12px; padding: 2px 9px; border-radius: 12px;
     background: var(--bg-subtle); color: var(--ink-2); margin: 0 5px 5px 0; cursor: pointer; border: 1px solid var(--line);
   }
+  .tag-chip .tag-count { margin-left: 6px; font-size: 11px; font-weight: 500; opacity: .75; }
   .tag-chip:hover { border-color: var(--ink-mute); }
   .tag-chip[aria-pressed="true"] { background: var(--primary-pale); color: var(--accent-text); border-color: var(--line-strong); font-weight: 600; }
 
@@ -1176,14 +1177,18 @@ function renderTagChips() {
   if (activeTagFilter && !idx.has(activeTagFilter)) activeTagFilter = null; // nothing carries that tag any more
   const tags = [...idx.entries()].sort((a, b) => a[1].name.toLowerCase().localeCompare(b[1].name.toLowerCase()));
   document.getElementById('tags-label').hidden = !tags.length;
-  tags.forEach(([key, { name }]) => {
+  tags.forEach(([key, { name, count }]) => {
     const chip = document.createElement('button');
     chip.type = 'button';
     chip.className = 'tag-chip';
     const c = tagColors[key];
     if (c) setTc(chip, c);
     chip.setAttribute('aria-pressed', String(activeTagFilter === key));
-    chip.textContent = name;
+    chip.append(name);
+    const cnt = document.createElement('span');
+    cnt.className = 'tag-count'; cnt.textContent = count;
+    chip.setAttribute('aria-label', `${name}, ${count} note${count === 1 ? '' : 's'}`);
+    chip.appendChild(cnt);
     chip.onclick = () => setTagFilter(key);
     el.appendChild(chip);
   });
@@ -3286,7 +3291,20 @@ async function shareNote() {
 async function copyPreview() { // rich text (pastes formatted into docs/email) plus a plain-text fallback
   const src = document.getElementById('md-preview');
   if (!src) return;
-  const html = src.innerHTML;
+  // Remote image URLs often don't survive a paste (auth/CORS/expiring tokens), so embed them as data URIs
+  const clone = src.cloneNode(true);
+  const blobToDataUrl = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(b); });
+  await Promise.all([...clone.querySelectorAll('img')].map(async img => {
+    const url = img.currentSrc || img.src;
+    if (!url || url.startsWith('data:')) return;
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(resp.status);
+      img.src = await blobToDataUrl(await resp.blob());
+      img.removeAttribute('srcset');
+    } catch (e) { img.src = url; } // keep the absolute URL if it can't be fetched
+  }));
+  const html = clone.innerHTML;
   const tmp = document.createElement('div');
   tmp.style.cssText = 'position:fixed;left:-9999px;top:0;width:600px';
   tmp.innerHTML = html;
