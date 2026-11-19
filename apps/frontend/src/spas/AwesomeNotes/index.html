@@ -172,6 +172,7 @@
   [aria-checked="true"] > .switch { background: var(--primary); }
   [aria-checked="true"] > .switch::after { transform: translateX(12px); }
   #settings-wrap .menu { min-width: 250px; }
+  .menu-version { display: flex; justify-content: space-between; gap: 12px; padding: 6px 12px; font-size: 12px; color: var(--ink-mute); opacity: .6; user-select: none; cursor: default; }
   .menu-sep { height: 1px; background: var(--line); margin: 4px 0; }
   #avatar-btn {
     width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--line); background: var(--primary); color: #fff;
@@ -563,6 +564,8 @@
         <button class="menu-item" role="menuitemcheckbox" id="sem-item" aria-checked="false" onclick="toggleSemantic()">
           <span class="txt">Semantic matching<span class="sub" id="sem-sub"></span></span><span class="switch" aria-hidden="true"></span>
         </button>
+        <div class="menu-sep"></div>
+        <div class="menu-version" aria-label="Version Alpha-1.0, updated 19 Nov 2026"><span>Version</span><span>Alpha-1.0 (19 Nov 2026)</span></div>
       </div>
     </div>
     <div class="menu-wrap" id="avatar-wrap">
