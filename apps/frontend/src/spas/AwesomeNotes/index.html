@@ -3296,6 +3296,7 @@ async function copyPreview() { // rich text (pastes formatted into docs/email) p
   if (!src) return;
   // Remote image URLs often don't survive a paste (auth/CORS/expiring tokens), so embed them as data URIs
   const clone = src.cloneNode(true);
+  let imgFailed = false;
   const blobToDataUrl = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(b); });
   await Promise.all([...clone.querySelectorAll('img')].map(async img => {
     const url = img.currentSrc || img.src;
@@ -3305,8 +3306,9 @@ async function copyPreview() { // rich text (pastes formatted into docs/email) p
       if (!resp.ok) throw new Error(resp.status);
       img.src = await blobToDataUrl(await resp.blob());
       img.removeAttribute('srcset');
-    } catch (e) { img.src = url; } // keep the absolute URL if it can't be fetched
+    } catch (e) { img.src = url; imgFailed = true; console.warn('Copy: could not embed image (bucket CORS?)', url, e); }
   }));
+  if (imgFailed) toast("Images couldn't be embedded, so they may not paste (bucket CORS not set up)", { ms: 6000 });
   const html = clone.innerHTML;
   const tmp = document.createElement('div');
   tmp.style.cssText = 'position:fixed;left:-9999px;top:0;width:600px';
