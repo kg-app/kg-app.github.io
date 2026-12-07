@@ -52,7 +52,7 @@
       gap: 16px;
     }
 
-    .app-link:hover .app-name {
+    a.app-link:hover .app-name {
       text-decoration: underline;
     }
 
@@ -63,13 +63,6 @@
 
     .new-tab-link svg {
       vertical-align: -2px;
-    }
-
-    /* stretches the icon link's click area over the whole card */
-    .new-tab-link::after {
-      content: "";
-      position: absolute;
-      inset: 0;
     }
 
     .app-thumb {
@@ -217,8 +210,9 @@
               contribute complementary capabilities to Analysis and the entire inquiry; the dotted circle represents
               mutual reinforcement, not a rigid sequence.</p>
             <p>Sample output story attached.
-              <a class="new-tab-link" href="apps/frontend/src/spas/CoInquiry/CoInquiry-sample-titanic_story.html" target="_blank" rel="noopener"
-                aria-label="Open sample story in a new tab" title="Open sample story in a new tab">
+              <a class="new-tab-link" href="apps/frontend/src/spas/CoInquiry/CoInquiry-sample-titanic_story.html"
+                target="_blank" rel="noopener" aria-label="Open sample story in a new tab"
+                title="Open sample story in a new tab">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
@@ -227,10 +221,22 @@
                 </svg>
               </a>
             </p>
+            <p>Download and use the skill (MIT license).
+              <a class="new-tab-link" href="https://github.com/kg-app/coinquiry-skill"
+                target="_blank" rel="noopener" aria-label="Open the CoInquiry skill on GitHub in a new tab"
+                title="Open the CoInquiry skill on GitHub in a new tab">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                  <path d="M15 3h6v6" />
+                  <path d="M10 14L21 3" />
+                </svg>
+              </a>
+
+            </p>
           </div>
           <span class="chip personal">Agentic Framework</span> <span class="chip personal">Visual Analytics</span>
         </div>
-        <span class="arrow">↗</span>
       </div>
     </li>
     <li>
