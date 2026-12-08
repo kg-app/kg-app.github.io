@@ -1,0 +1,1017 @@
+<!doctype html>
+<html lang="en"><head>
+    <script>
+      (function() {
+        // Capture host references before any artifact code runs: Window.parent
+        // is [Replaceable] (a top-level `var parent` in artifact code would
+        // replace the accessor with a data property), and a top-level
+        // `const crypto` would shadow the global — either would otherwise
+        // silently break the bridge for artifacts that worked before.
+        const realParent = window.parent;
+        const downloadTarget = '/';
+        const cryptoObj = window.crypto;
+        const RealURL = URL;
+        const realDecodeURIComponent = decodeURIComponent;
+        const RealTextEncoder = TextEncoder;
+        const realAtob = atob;
+        const realHistory = window.history;
+        const RealHashChangeEvent = window.HashChangeEvent;
+        const realDispatchEvent = window.dispatchEvent.bind(window);
+        // html-to-image is only used by takeScreenshot: fetched on first use, not as a
+        // parser-blocking tag. Native fetch, captured before the proxy override below.
+        const realFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+        const HTML_TO_IMAGE_SRC = "https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js";
+        const HTML_TO_IMAGE_INTEGRITY = "sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==";
+        let htmlToImageLoad = null;
+        const loadHtmlToImage = () => {
+          if (!htmlToImageLoad) {
+            htmlToImageLoad = (realFetch
+              ? realFetch(HTML_TO_IMAGE_SRC, { integrity: HTML_TO_IMAGE_INTEGRITY, credentials: 'omit', referrerPolicy: 'no-referrer' })
+              : Promise.reject(new Error('fetch unavailable'))
+            )
+              .then((res) => {
+                if (!res.ok) throw new Error('html-to-image failed to load (' + res.status + ')');
+                return res.text();
+              })
+              .then((source) => {
+                // UMD bundle: hide the artifact's AMD/CommonJS globals so it takes the
+                // window-global branch; inline script text runs synchronously on insert.
+                const hidden = ['define', 'module', 'exports'].map((k) => {
+                  const entry = { k, own: Object.prototype.hasOwnProperty.call(window, k), v: window[k] };
+                  try { window[k] = undefined; } catch (e) {}
+                  return entry;
+                });
+                try {
+                  const el = document.createElement('script');
+                  el.text = source;
+                  (document.head || document.documentElement).appendChild(el);
+                } finally {
+                  hidden.forEach(({ k, own, v }) => {
+                    try { if (own) { window[k] = v; } else { delete window[k]; } } catch (e) {}
+                  });
+                }
+                if (!window.htmlToImage) throw new Error('html-to-image unavailable after load');
+                return window.htmlToImage;
+              });
+            // A failed load may be transient; let the next screenshot retry.
+            htmlToImageLoad.catch(() => { htmlToImageLoad = null; });
+          }
+          return htmlToImageLoad;
+        };
+        // crypto.randomUUID exists only in Secure Contexts; fall back to a
+        // unique non-crypto id elsewhere (http://LAN-IP dev flows) —
+        // uniqueness is what the bridge needs, unpredictability is
+        // defense-in-depth on top of the source guards.
+        const newRequestId =
+          cryptoObj && typeof cryptoObj.randomUUID === "function"
+            ? function () { return cryptoObj.randomUUID(); }
+            : function () { return Date.now() + "-" + Math.random(); };
+
+        // Bridge request ids are crypto-random (not sequential) so they
+        // cannot be predicted by other frames in the tab.
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        // storage.get and .list calls not yet answered, read by the parent at this frame's 'load' (an answer may restyle the page); counted
+        // here, not there, because WebKit can run this frame's 'load' in the parent before a message posted while parsing has arrived.
+        let storageReadsOut = 0;
+        try { Object.defineProperty(window, '__storageReadsOut', { configurable: true, get: () => storageReadsOut }); } catch (e) {}
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+              storageReadsOut += 1;
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+              storageReadsOut += 1;
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = newRequestId();
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Null-body statuses: Response(stream, {status: 204}) throws
+                // per the Fetch spec, which would escape this resolver and
+                // hang the artifact's await forever.
+                if (response.status === 204 || response.status === 205 || response.status === 304) {
+                  try {
+                    resolve(new Response(null, {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers
+                    }));
+                  } catch (err) {
+                    // Invalid statusText/header bytes can throw here too.
+                    reject(new TypeError(
+                      'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                    ));
+                  }
+                  return;
+                }
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream. Response()
+                // requires status in [200, 599]; an opaque/no-cors fetch
+                // forwards status 0, which would throw here and escape the
+                // resolver, hanging the artifact's await. Surface it as a
+                // network-error-shaped rejection instead.
+                try {
+                  resolve(new Response(stream, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: response.headers
+                  }));
+                } catch (err) {
+                  streamControllers.delete(channelId);
+                  reject(new TypeError(
+                    'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                  ));
+                }
+              },
+              reject,
+              channelId
+            });
+            
+            realParent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          // Only the embedding parent may drive the bridge — sibling and
+          // nested frames can also postMessage into this window.
+          if (event.source !== realParent) return;
+          if (event.data.type === 'takeScreenshot') {
+            // Echo the request's nonce so the requester can correlate the
+            // reply to ITS request — a reply without the expected nonce
+            // (e.g. from a stale pre-remount artifact) is ignored upstream.
+            const screenshotNonce = event.data.nonce;
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures and toPng errors so the parent always
+            // gets a response instead of hanging forever.
+            try {
+              const htmlToImage = await loadHtmlToImage();
+              // Draws only the top, 630/1200 of the width tall, as the link preview is 1200x630. `height` also shortens html-to-image's copy of the root and
+              // what its % min- and max-height resolve against, which moves centred content; `style` undoes that. Keep in step with app/page.tsx.
+              const previewHeight = Math.ceil((rootElement.offsetWidth * 630) / 1200);
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                ...(rootElement.offsetHeight > previewHeight && {
+                  height: previewHeight,
+                  style: { height: window.getComputedStyle(rootElement).height, minHeight: '0', maxHeight: 'none' },
+                }),
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              realParent.postMessage({
+                type: 'screenshotData',
+                nonce: screenshotNonce,
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            storageReadsOut -= 1;
+            if (event.data.error) {
+              callback.reject(Object.assign(new Error(event.data.error), { code: event.data.code }));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            storageReadsOut -= 1;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        // An SVG <a> exposes href as an SVGAnimatedString; its baseVal is the attribute
+        // as written, so resolve it against the base URL as the browser does for an HTML <a>.
+        const resolvedHref = (linkEl) => {
+          if (typeof linkEl.href === "string") return linkEl.href;
+          const written = linkEl.href?.baseVal;
+          // A same-document SVG link, such as one that begins an animation, stays with the browser.
+          if (!written || written.trim().startsWith("#")) return "";
+          try {
+            return new RealURL(written, linkEl.baseURI).href;
+          } catch (error) {
+            return written;
+          }
+        };
+
+        // This frame's URL is about:srcdoc, so the browser resolves "#id" against the renderer
+        // page and would load that page in the frame instead of scrolling.
+        const sameDocumentFragment = (linkEl) => {
+          const written = linkEl.getAttribute("href")?.trim();
+          if (!written?.startsWith("#") || document.querySelector("base[href]")) return null;
+          return written.slice(1);
+        };
+
+        // Same as focusFragmentTarget in app/page.tsx; change both together.
+        const focusFragmentTarget = (target, focusVisible) => {
+          if (!document.hasFocus() || target === document.body) return;
+          target.focus({ preventScroll: true, focusVisible });
+          if (document.activeElement === target || target.hasAttribute("tabindex")) return;
+          const takeBack = () => {
+            if (document.activeElement === target) return;
+            target.removeAttribute("tabindex");
+            target.removeEventListener("blur", takeBack);
+          };
+          target.setAttribute("tabindex", "-1");
+          target.addEventListener("blur", takeBack);
+          target.focus({ preventScroll: true, focusVisible });
+          takeBack();
+        };
+
+        // Not location.replace: a navigation also scrolls and moves focus. replaceState fires no hashchange, so the page is told here.
+        const moveAddress = (fragment) => {
+          const oldURL = window.location.href;
+          const newURL = new RealURL("#" + fragment, oldURL).href;
+          if (newURL === oldURL) return;
+          try {
+            realHistory.replaceState(realHistory.state, "", newURL);
+          } catch (error) {
+            // Safari and Firefox throw when it is called too often.
+            return;
+          }
+          setTimeout(() => realDispatchEvent(new RealHashChangeEvent("hashchange", { oldURL, newURL })));
+        };
+
+        const scrollToFragment = (fragment, linkEl) => {
+          let decoded = fragment;
+          try {
+            decoded = realDecodeURIComponent(fragment);
+          } catch (error) {}
+          let target = document.getElementById(fragment) ?? document.getElementById(decoded);
+          for (const named of target ? [] : document.getElementsByName(decoded)) {
+            if (named.localName === "a") {
+              target = named;
+              break;
+            }
+          }
+          if (target) {
+            target.scrollIntoView();
+            focusFragmentTarget(target, linkEl.matches(":focus-visible"));
+          } else if (decoded.toLowerCase() === "top") {
+            window.scrollTo(0, 0);
+          } else {
+            return false;
+          }
+          return true;
+        };
+
+        // Same decoder as dataUrlFile in app/page.tsx; change both together.
+        const hexPair = /^[0-9a-f]{2}$/i;
+        const dataUrlFile = (href) => {
+          const hash = href.indexOf("#");
+          const url = hash === -1 ? href : href.slice(0, hash);
+          const comma = url.indexOf(",");
+          if (comma === -1) return null;
+          const header = url.slice(0, comma);
+          const payload = url.slice(comma + 1);
+          const mimeMatch = header.match(/data:([^;]+)/);
+          const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+          const declaredBase64 = header
+            .split(";")
+            .slice(1)
+            .some((param) => param.trim().toLowerCase() === "base64");
+          const type = mimeMatch ? mimeMatch[1].trim().toLowerCase() : "";
+          const binaryType = type !== "" && !type.startsWith("text/");
+          if (declaredBase64 || (binaryType && !payload.includes("%"))) {
+            let binary = null;
+            try {
+              binary = realAtob(
+                payload.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
+              );
+            } catch (error) {
+              if (declaredBase64) return null;
+            }
+            if (binary !== null) {
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+              }
+              return { mimeType, data: bytes.buffer };
+            }
+          }
+          const input = new RealTextEncoder().encode(payload);
+          const bytes = new Uint8Array(input.length);
+          let length = 0;
+          for (let i = 0; i < input.length; i++) {
+            if (input[i] === 0x25 && i + 2 < input.length) {
+              const pair = String.fromCharCode(input[i + 1], input[i + 2]);
+              if (hexPair.test(pair)) {
+                bytes[length++] = parseInt(pair, 16);
+                i += 2;
+                continue;
+              }
+            }
+            bytes[length++] = input[i];
+          }
+          return { mimeType, data: bytes.slice(0, length).buffer };
+        };
+
+        const onLinkClick = (event) => {
+          // Not instanceof Element: an artifact's own top-level class Element shadows the global.
+          if (typeof event.target?.closest !== "function") return;
+    
+          const linkEl = event.target.closest("a, area[href]");
+          const href = linkEl && resolvedHref(linkEl);
+          if (!href) return;
+
+          const fragment = sameDocumentFragment(linkEl);
+          if (fragment !== null) {
+            const handledByArtifact = event.defaultPrevented;
+            event.preventDefault();
+            if (handledByArtifact || fragment === "") return;
+            // Not for a script's click while the person is in the chat: the page may take the keyboard when its address changes.
+            if (false && (event.isTrusted || document.hasFocus())) moveAddress(fragment);
+            if (scrollToFragment(fragment, linkEl)) return;
+            // A fragment that names nothing in the artifact may name something in the host,
+            // such as a project thread. The artifact's own listeners still see the click.
+            realParent.postMessage({ type: 'openExternal', href }, '*');
+            return;
+          }
+          const filename = linkEl.getAttribute("download") ?? "";
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          followLink(href, filename);
+        };
+
+        const followLink = (href, filename) => {
+          if (href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              realParent.postMessage({
+                type: "downloadFile",
+                filename,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              }, downloadTarget);
+            });
+          } else if (href.startsWith("data:")) {
+            const file = dataUrlFile(href);
+            if (!file) return;
+            realParent.postMessage({
+              type: "downloadFile",
+              filename,
+              data: file.data,
+              mimeType: file.mimeType,
+            }, downloadTarget);
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            realParent.postMessage({
+              type: 'openExternal',
+              href,
+            }, '*');
+          }
+        };
+        window.addEventListener('click', onLinkClick);
+
+        // HACK: a click on an <a download> that is not in the document, or a dispatched click that does not bubble, never reaches the window
+        // listener, so the link gets a listener of its own while its click() or dispatchEvent() runs, after the artifact's. Change with app/page.tsx.
+        const RealAnchor = window.HTMLAnchorElement;
+        const RealMouseEvent = window.MouseEvent;
+        const anchorProto = RealAnchor?.prototype;
+        const superProto = anchorProto && Object.getPrototypeOf(anchorProto);
+        if (typeof RealAnchor === 'function' && typeof RealMouseEvent === 'function' && typeof superProto?.click === 'function' && typeof superProto?.dispatchEvent === 'function') {
+          const onMissedClick = (event) => {
+            if (!event.defaultPrevented) onLinkClick(event);
+          };
+          // Links whose click() or dispatchEvent() is running, so a call made during it leaves the outer call's listener in place.
+          const listening = new WeakSet();
+          const callHearingMissed = (anchor, bubbles, call) => {
+            if (!(anchor instanceof RealAnchor) || !anchor.hasAttribute('download') || (anchor.isConnected && bubbles) || listening.has(anchor)) {
+              return call();
+            }
+            listening.add(anchor);
+            anchor.addEventListener('click', onMissedClick);
+            try {
+              return call();
+            } finally {
+              listening.delete(anchor);
+              anchor.removeEventListener('click', onMissedClick);
+            }
+          };
+          anchorProto.click = function () {
+            return callHearingMissed(this, true, () => superProto.click.call(this));
+          };
+          anchorProto.dispatchEvent = function (event) {
+            const call = () => superProto.dispatchEvent.call(this, event);
+            return event instanceof RealMouseEvent && event.type === 'click' ? callHearingMissed(this, event.bubbles, call) : call();
+          };
+        }
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          realParent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+        const { failedLoadText, forwardConsole } = (() => {
+          function failedLoadText(r){try{const t=r;if(t.isTrusted!==!0||t.type!=="error")return;const e=t.target,i=e.complete===!1||e.naturalWidth>0||e.error===null;if(e.nodeType!==1||i)return;const n=e.currentSrc!==e.src&&e.currentSrc||e.getAttribute("src")||e.getAttribute("href");return n?`Couldn\u2019t load ${n.length>200?n.slice(0,100)+"\u2026"+n.slice(-100):n}`:void 0}catch{return}}function forwardConsole(r,t){const e=String,i=o=>{try{return failedLoadText(o)??e(o??"")}catch{return"[object Object]"}},n=[["log",""],["error","Error: "],["warn","Warning: "]];for(const[o,s]of n){const u=r[o];r[o]=(...c)=>{u.apply(r,c),t(s+c.map(i).join(" "))}}}
+          return { failedLoadText, forwardConsole };
+        })();
+        // Only for a page that still shows nothing a second later: one that draws usually works on after a refused sound or a failed side call.
+        // A frame hidden behind the code view has no height, so a full-window canvas there would read as empty.
+        window.addEventListener('unhandledrejection', (event) => {
+          // Read now: within the second, the page can point the same element at another file.
+          const failedLoad = failedLoadText(event.reason);
+          setTimeout(() => {
+            if (event.defaultPrevented || document.readyState === 'loading' || !window.innerHeight) return;
+            for (const el of document.querySelectorAll('body *')) {
+              if (el.getBoundingClientRect().height > 0) return;
+            }
+            if (document.body?.innerText.trim()) return;
+            realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + (event.reason?.message || failedLoad || event.reason) }, '*');
+          }, 1000);
+        });
+
+        try {
+          (() => {
+            const l=URL;function guardAgainstLeaving(t,d,g){const{navigation:n}=t;if(t===t.top||!(n instanceof t.EventTarget&&"currentEntry"in n))return()=>{};const{document:i,navigator:s}=t,o="userAgentData"in s,v=o?/^(about|blob):/:/^(?!https?:|data:)/,c=a=>{const{canIntercept:f,destination:u,downloadRequest:h}=a;if(a.defaultPrevented||!a.cancelable||f||h!==null||v.test(u.url)||(a.preventDefault(),!i.hasFocus()||!o&&i.activeElement?.matches(":read-write")))return;const e=new l(u.url),r=new l(i.baseURI);e.origin!==r.origin?s.userActivation?.isActive!==!1&&d(e.href):o&&e.hash&&e.pathname+e.search===r.pathname+r.search&&g?.(e.hash.slice(1))};return n.addEventListener("navigate",c),()=>n.removeEventListener("navigate",c)}
+            guardAgainstLeaving(window, (href) => followLink(href, ""), (fragment) => {
+              if (false) moveAddress(fragment);
+              scrollToFragment(fragment, document.activeElement ?? document.documentElement);
+            });
+          })();
+        } catch (e) {}
+
+        try {
+          if (false) (() => {
+            const U=/^(text|search|url|tel|email|password|number|date|month|week|time|datetime-local)$/;function sendSubmitEvents(o){const{document:d,SubmitEvent:w}=o,{apply:x,get:m,getPrototypeOf:A}=Reflect,{stringify:K}=JSON,{max:D}=Math,I=String,r=o.HTMLFormElement.prototype,C=o.Document.prototype,L=m(r,"requestSubmit");let M=!L;const u=d.createElement("form");if(u.addEventListener("submit",t=>{M=!0,t.preventDefault(),t.stopPropagation()}),d.documentElement.append(u),u.requestSubmit?.(),u.remove(),M)return;const v=o.setTimeout.bind(o),R=o.clearTimeout.bind(o),c=(t,e)=>m(r,e,t),p=new WeakSet,k=t=>/^(submit|image)$/.test(t.type),E=(t,e)=>{if(p.has(t)||!c(t,"isConnected"))return;const n=C.hasFocus.call(d)?"reportValidity":"checkValidity";p.add(t);const s=(c(t,"noValidate")||e?.formNoValidate||r[n].call(t))&&r.dispatchEvent.call(t,new w("submit",{bubbles:!0,cancelable:!0,submitter:e}));p.delete(t),s&&(e?.formMethod||c(t,"method"))==="dialog"&&r.closest.call(t,"dialog")?.close(e?.getAttribute("value")??void 0)},f=t=>t.composedPath().find(e=>e.tagName==="BUTTON"||e.tagName==="INPUT");let T=0,H=0;const S=t=>{T+=t.filter(({target:e,attributeName:n,oldValue:s})=>!n||r.getAttribute.call(e,n)!==s).length},b=new o.MutationObserver(S),g=t=>{S(b.takeRecords());const e=[...c(t,"elements")];return K([T,e.map(n=>[n.checked,I(n.value)])])},N=(t,e)=>{for(const n of[d,t.getRootNode()])b.observe(n,{subtree:!0,childList:!0,attributeOldValue:!0,characterData:!0});return R(H),H=v(()=>b.disconnect(),1e3),g(e)},h=()=>{T++};let y;const O=t=>{const e=f(t);y=t.type==="keydown"&&t.key==="Enter"&&e?.form?N(e,e.form):void 0},F=new WeakMap,V=t=>{const e=f(t);if(e?.form){const n=N(e,e.form);F.set(e,t.isTrusted&&!t.detail&&y||n)}},P=new WeakSet,B=o.EventTarget.prototype,_=Object.freeze({__proto__:null,apply(t,e,n){x(t,e,n),e&&n[0]==="click"&&P.add(e)}});B.addEventListener=new Proxy(m(B,"addEventListener"),_);const q=(t,e)=>{const n=t.composedPath(),s=D(n.indexOf(e.form),n.indexOf(e)+1),l=e.hasAttribute("type");return n.slice(0,s).some(i=>i.onclick||!l&&P.has(i))},W=Object.entries({click:V,copy:h,DOMActivate:t=>{const e=f(t);t.isTrusted&&e?.form&&k(e)&&!e.matches(":disabled")&&!q(t,e)&&g(e.form)===F.get(e)&&E(e.form,e)},keydown:O,keypress:t=>{const e=t.composedPath()[0],{form:n}=e,s=a=>a.tagName==="INPUT"&&U.test(a.type);if(!t.isTrusted||t.key!=="Enter"||!n||!s(e))return;const l=e.getRootNode(),i=[...c(n,"elements"),...A(l).querySelectorAll.call(l,"input[type=image]")].filter(a=>a.form===n);if(i.filter(s).length===1&&!i.some(k)){const a=y;v(()=>{!t.defaultPrevented&&g(n)===a&&E(n,null)})}},keyup:O,focusin:h,submit:h});for(const[t,e]of W)o.addEventListener(t,e,!0);r.requestSubmit=function(t){L.call(this,t),E(this,t??null)}}
+            sendSubmitEvents(window);
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const m=1e3,b=Reflect.apply;function lacksWebgl(e,l=Object.getOwnPropertyDescriptor(e.HTMLCanvasElement.prototype,"getContext")?.value){if(typeof e.WebGLRenderingContext!="function")return!0;if(typeof l!="function")return!1;const u=e.document.createElement("canvas"),o=b(l,u,["webgl"])??b(l,u,["experimental-webgl"]);return o instanceof e.WebGLRenderingContext&&o.getExtension("WEBGL_lose_context")?.loseContext(),o===null}function watchWebgl(e,l){const u=e.setTimeout.bind(e),o=e.HTMLCanvasElement.prototype,i=Object.getOwnPropertyDescriptor(o,"getContext"),f=i?.value;if(!i||typeof f!="function")return()=>{};let s=!1,d=!1,p=!1,c=null;const g=new WeakSet,h=new WeakSet,C=t=>{const{width:n,height:r}=t.getBoundingClientRect();return t.isConnected&&t.ownerDocument===e.document&&n>0&&r>0},a=()=>{d||(d=p)},L=(t,n,r)=>{if(n!=="webgl"&&n!=="webgl2"&&n!=="experimental-webgl"){r&&h.add(t);return}if(r){c=!0;return}s||g.has(t)||(c??(c=!lacksWebgl(e,f)),!c&&(g.add(t),e.addEventListener("error",a),e.addEventListener("unhandledrejection",a),p=!0,u(()=>{p=!1},0),u(()=>{!s&&!h.has(t)&&(d||C(t))&&(s=!0,l())},1e3)))};return Object.defineProperty(o,"getContext",{...i,value:function(...n){const r=b(f,this,n);try{L(this,n[0],r!==null)}catch{}return r}}),()=>{s=!0,e.removeEventListener("error",a),e.removeEventListener("unhandledrejection",a),Object.defineProperty(o,"getContext",i)}}
+            watchWebgl(window, () => realParent.postMessage({ type: 'webglUnavailable' }, '*'));
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const H=Reflect.apply,x=/^(pointer|mouse)(down|up)$|^touch(start|end)$|^click$/,R=500;function gateFocus(t,M){const o=t.document,a=o.hasFocus.bind(o),m=t.setTimeout.bind(t),g=t.queueMicrotask.bind(t),y=t.performance.now.bind(t.performance),L=t.Element;let l=null,i={},E=null,f=!1,d=!1,p=0;const r=(e,n)=>{const s=e,b=s[n];return s[n]=function(...v){const k=t.event;if(a()||y()<p||k?.isTrusted&&x.test(k.type)){H(b,this,v);return}E=o.activeElement,this instanceof L?(this===l||!f)&&(i={...this===l&&i,[n]:v},l=this,f=!0,g(()=>f=!1)):l??(l=o.body),d||(d=!0,M())},()=>{s[n]=b}},S=[r(t,"focus"),r(t.HTMLElement.prototype,"focus"),r(t.SVGElement.prototype,"focus"),r(t.HTMLInputElement.prototype,"select"),r(t.HTMLTextAreaElement.prototype,"select")];let u=null;const T=()=>{const e=u;if(u=null,!a())return;const n=l,s=i;l=null,i={},(o.activeElement===o.body||e===null&&o.activeElement===E)&&o.getSelection()?.isCollapsed!==!1&&(e===null||e==="mouse")&&(n?.localName==="iframe"&&n.blur(),n?.focus({...s.focus?.[0],...e!==null&&{preventScroll:!0}}),s.select&&n?.select())},h=new AbortController,c=(e,n,s=!1)=>t.addEventListener(e,n,{capture:s,signal:h.signal});c("pointerdown",e=>u=e.pointerType,!0),c("pointercancel",()=>u=null,!0),c("blur",()=>{u=null,p=0});for(const e of["pointerdown","contextmenu"])c(e,n=>{n.isTrusted&&(n.button>0||e==="contextmenu")&&(p=y()+R)},!0);return c("click",e=>{e.isTrusted&&u!==null&&!a()&&t.focus(),m(T,0)},!0),c("focus",()=>{d=!1,m(()=>u??T(),0)},!0),()=>{h.abort(),l=null,S.forEach(e=>e())}}
+            gateFocus(window, () => realParent.postMessage({ type: 'focusRefused' }, '*'));
+          })();
+        } catch (e) {}
+
+        // Last, so that if this throws, everything above is already set up.
+        forwardConsole(window.console, (line) => realParent.postMessage({ type: 'console', message: line }, '*'));
+      })();
+    </script>
+  <style id="claude-scrollbar">@layer claude-scrollbar{*{scrollbar-width:thin}html{scrollbar-color:rgb(128 128 128 / 50%) transparent}}</style><script>
+(function(){"use strict";if(window.__coworkHtmlReviewGuest)return;window.__coworkHtmlReviewGuest=true;var READY_TYPE="__cowork_html_review_ready__";var SEL_CLASS="__cwhr-sel";var CONTEXT_LEN=32;var EXACT_CAP=1000;var port=null;var mode=false;var chordLive=false;var pins=[];var quotes=[];var quoteRanges=Object.create(null);var hoverEl=null;var selected=null;var hasTextSel=false;var rafPending=false;var _MessageChannel=window.MessageChannel;var _topPost=window.top.postMessage.bind(window.top);function visibleText(el){var t=typeof el.innerText==="string"?el.innerText:(el.textContent||"");return t.replace(/\s+/g," ").trim();}var BUBBLE_CURSOR= "url(\"data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'24'%20height%3D'24'%20viewBox%3D'0%200%2024%2024'%3E%3Cpath%20d%3D'M12%20.5h0A11.5%2011.5%200%200%201%2023.5%2012v0A11.5%2011.5%200%200%201%2012%2023.5H2.5a2%202%200%200%201-2-2V12A11.5%2011.5%200%200%201%2012%20.5Z'%20fill%3D'%23fff'%20stroke%3D'rgba(0%2C0%2C0%2C0.22)'%20stroke-width%3D'1'%2F%3E%3C%2Fsvg%3E\") 1 23, url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACjklEQVR4AbRWS2gaURR9TGpiFTUEWpKQkA+EruqizWcRSBRT/G8KKpXiyo0ra1fVNiDFLmypFUo3iht/iO4Uay1FGwtFECl1p6KWLly4CGqrSMTY+wRFQ7WhGYd7Zu697845b+7M8B6BJh+UxcXFG3a7XeTxeHQAC+C12+1+ZLPZhHgMbp8FjLWxAkaj8U48Hg8lEomfIpEoLBaLLTKZTAd4LJFI3kD8HsZ+xGKxoMFgYI9T+JvAtUAg8FylUn3hcDj8ra0t6vLyMmKxWIhCofSAfZyDMRqXy+Wr1eqvPp/vKYjMAEZsRMDpdN6MRCKf+Xz+8cbGBm2kckIAtXShUGgKh8Mnfr9/Ybh0IKDT6a4vLS19EggE+wwGY7jmUj6TyUTQyv35+fmP0MbBexkISKVS+97e3u1LsU0oAo67Go3G1i/pCZjN5t3Nzc0H/zPzPlH/ip8EWvbQYrHs4hwWmN3e3n62traGfZy7MtbX12fYbPYTIKIQOzs7C6urq/cgINVWVlaO4EtjEXq9nken06mksgMZtJthtVp5xNzcHBsEIEWu0Wg0RKVS2USz2WTigFx6hPCkMTfRarXgB6WQzd/j63Q6bdK+nB7j0KnRaCCCIMpTE4D2oEql8m1qAvV6/VSr1U5PIJvN+qFjv6fyBIVC4ZfD4XgJAmekC9RqNZROp1+FQqESCCDSBWCVO1EoFC8wOQZpAnjm0Wj0O/xX94H4HNAzotvtNnreFU6lUgllMplAMpnclcvlp8NURC6Xi8BLGc5N9NvtNqpWq6hcLqN8Pn8OLUkAMe/g4EAOG4WzizcTJpPpA6zFIpfL9Ra2I45/IRgM2lKp1LtisXjs9XpvHR4eHimVythF4n78BwAA//8r8OPFAAAABklEQVQDAPCY8Oae0TJxAAAAAElFTkSuQmCC\") 1 23, default";function injectStyle(){var style=document.createElement("style");var ANY=":not(#__cwhr_)";var MODE="html[data-cwhr-mode]";var COMPOSING=MODE+"[data-cwhr-composing]";style.textContent="."+SEL_CLASS+"{outline:1px solid hsl(40 70% 40%) !important;outline-offset:0;}"+MODE+ANY+","+MODE+" "+ANY+"{cursor:"+BUBBLE_CURSOR+" !important;}"+COMPOSING+ANY+","+COMPOSING+" "+ANY+"{cursor:default !important;}";(document.head||document.documentElement).appendChild(style);}function isUnique(sel){try{return document.querySelectorAll(sel).length===1;}catch(e){return false;}}function hasInvisibles(s){for(var i=0;i<s.length;i++){var c=s.codePointAt(i);if(c>0xffff)i++;if(c<=0x1f||c===0x061c||c===0x070f||c===0xad||(c>=0x7f&&c<=0x9f)||c===0x115f||c===0x1160||c===0x180e||(c>=0x200b&&c<=0x200f)||(c>=0x202a&&c<=0x202e)||(c>=0x2060&&c<=0x2064)||(c>=0x2066&&c<=0x2069)||c===0x3164||c===0xfeff||(c>=0xfff9&&c<=0xfffb)||c===0xffa0||(c>=0xe0000&&c<=0xe007f)){return true;}}return false;}function escapeAttr(v){return String(v).replace(/\\/g,"\\\\").replace(/"/g,'\\"');}function selectorFor(el){if(el.id&&!hasInvisibles(el.id)&&isUnique("#"+CSS.escape(el.id))){return"#"+CSS.escape(el.id);}for(var i=0;i<el.attributes.length;i++){var attr=el.attributes[i];if(attr.name.indexOf("data-")===0&&attr.value&&!hasInvisibles(attr.value)){var dataSel="["+attr.name+'="'+escapeAttr(attr.value)+'"]';if(isUnique(dataSel))return dataSel;}}var parts=[];var cur=el;while(cur&&cur!==document.body&&cur.nodeType===1&&parts.length<10){var sel=cur.tagName.toLowerCase();var parent=cur.parentElement;if(parent){var sameTag=[];for(var c=0;c<parent.children.length;c++){if(parent.children[c].tagName===cur.tagName)sameTag.push(parent.children[c]);}if(sameTag.length>1){sel+=":nth-of-type("+(sameTag.indexOf(cur)+1)+")";}}parts.unshift(sel);if(parent&&parent.id&&!hasInvisibles(parent.id)&&isUnique("#"+CSS.escape(parent.id))){parts.unshift("#"+CSS.escape(parent.id));return parts.join(" > ");}cur=parent;}if(cur===document.body){parts.unshift("body");return parts.join(" > ");}return":not(*)";}function descriptorFor(el){var tag="<"+el.tagName.toLowerCase()+">";var idPart=el.id?" #"+el.id:"";var text=visibleText(el).slice(0,60);var textPart=text?' "'+text+'"':"";var section=el.parentElement;while(section&&(!section.id||section.id.indexOf("artifacts-component-root")===0)){section=section.parentElement;}var sectionPart=section&&section.id?" in #"+section.id:"";return(tag+idPart+textPart+sectionPart).slice(0,400);}function textOffset(node,offset){var body=document.body;if(!body)return-1;try{var pre=document.createRange();pre.selectNodeContents(body);pre.setEnd(node,offset);return pre.toString().length;}catch(e){return-1;}}function rangeForOffsets(start,end){var body=document.body;if(!body)return null;var walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT);var acc=0;var range=document.createRange();var haveStart=false;var t;while((t=walker.nextNode())){var next=acc+t.length;if(!haveStart&&start<next){range.setStart(t,start-acc);haveStart=true;}if(haveStart&&end<=next){range.setEnd(t,end-acc);return range;}acc=next;}return null;}function locateQuote(text,q){var ex=q.exact;if(!ex)return null;var hint=q.startOffset>=0?q.startOffset:0;if(text.slice(hint,hint+ex.length)===ex){return{start:hint,end:hint+ex.length};}var best=-1;var bestScore=-1;var bestDist=Infinity;var scanned=0;for(var idx=text.indexOf(ex);idx!==-1&&++scanned<=1000;idx=text.indexOf(ex,idx+1)){var before=text.slice(Math.max(0,idx-CONTEXT_LEN),idx);var after=text.slice(idx+ex.length,idx+ex.length+CONTEXT_LEN);var sc=0;for(var i=1;i<=q.prefix.length&&i<=before.length;i++){if(q.prefix[q.prefix.length-i]!==before[before.length-i])break;sc++;}for(var j=0;j<q.suffix.length&&j<after.length;j++){if(q.suffix[j]!==after[j])break;sc++;}var dist=Math.abs(idx-hint);if(sc>bestScore||(sc===bestScore&&dist<bestDist)){best=idx;bestScore=sc;bestDist=dist;}}return best===-1?null:{start:best,end:best+ex.length};}function collectLineRects(range,cap){var out=[];var rects=range.getClientRects();for(var i=0;i<rects.length&&out.length<cap;i++){var r=rects[i];if(r.width>0&&r.height>0){out.push({x:r.left,y:r.top,w:r.width,h:r.height});}}return out;}function reportTextSel(full){if(!port)return;var sel=window.getSelection();var r=sel&&!sel.isCollapsed&&sel.rangeCount>0?sel.getRangeAt(0):null;if(!r||!document.body||!document.body.contains(r.commonAncestorContainer)){if(hasTextSel){hasTextSel=false;port.postMessage({type:"textClear"});}return;}hasTextSel=true;var br=r.getBoundingClientRect();var msg={type:"textCapture",rect:{x:br.left,y:br.top,w:br.width,h:br.height},lineRects:collectLineRects(r,80),};if(full){var live=document.body.textContent||"";var so=textOffset(r.startContainer,r.startOffset);var eo=textOffset(r.endContainer,r.endOffset);if(so<0||eo<0||eo<=so){hasTextSel=false;port.postMessage({type:"textClear"});return;}var capped=Math.min(eo,so+EXACT_CAP);if(capped<eo){var hc=live.charCodeAt(capped-1);if(hc>=0xd800&&hc<=0xdbff)capped--;}if(capped<=so){port.postMessage(msg);return;}var pStart=Math.max(0,so-CONTEXT_LEN);var pc=live.charCodeAt(pStart);if(pc>=0xdc00&&pc<=0xdfff)pStart++;var sEnd=Math.min(live.length,capped+CONTEXT_LEN);if(sEnd<live.length){var sc=live.charCodeAt(sEnd-1);if(sc>=0xd800&&sc<=0xdbff)sEnd--;}msg.exact=live.slice(so,capped);msg.prefix=live.slice(pStart,so);msg.suffix=live.slice(capped,sEnd);msg.startOffset=so;msg.endOffset=capped;}port.postMessage(msg);}function clearSelection(){if(selected){selected.classList.remove(SEL_CLASS);selected=null;}}var cursorPending=false;var cursorX=-1;var cursorY=-1;function flushCursor(){cursorPending=false;if(!port)return;var hover=null;if(hoverEl&&hoverEl.nodeType===1&&hoverEl!==document.body&&hoverEl!==document.documentElement){var r=hoverEl.getBoundingClientRect();if(r.width>0||r.height>0){hover={x:r.left,y:r.top,w:r.width,h:r.height};}}port.postMessage({type:"cursor",x:cursorX,y:cursorY,hover:hover});}function scheduleCursor(){if(!cursorPending){cursorPending=true;requestAnimationFrame(flushCursor);}}function onMouseMove(ev){if(!mode||!port)return;var de=document.documentElement;if(ev.clientX>=de.clientWidth||ev.clientY>=de.clientHeight){cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();return;}cursorX=ev.clientX;cursorY=ev.clientY;hoverEl=ev.target;scheduleCursor();}function onMouseLeave(){if(!mode||!port)return;cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();}function onClick(ev){if(!port)return;if(!mode){var s=window.getSelection();if(!s||s.isCollapsed)port.postMessage({type:"clickAway"});return;}ev.preventDefault();ev.stopImmediatePropagation();var el=ev.target;if(!el||el.nodeType!==1||el===document.documentElement)return;if(el===document.body&&el.firstElementChild){}clearSelection();selected=el;el.classList.add(SEL_CLASS);var rect=el.getBoundingClientRect();var pinX=rect.width>0?(ev.clientX-rect.left)/ rect.width:0.5;var pinY=rect.height>0?(ev.clientY-rect.top)/ rect.height:0.5;port.postMessage({type:"capture",selector:selectorFor(el).slice(0,1000),textHint:visibleText(el).slice(0,300),descriptor:descriptorFor(el),pinX:Math.min(1,Math.max(0,pinX)),pinY:Math.min(1,Math.max(0,pinY)),clientX:ev.clientX,clientY:ev.clientY,rectLeft:rect.left,rectTop:rect.top,});}var keyEl=null;var keyAt=-1;function collectBlocks(el,out){for(var c=el.firstElementChild;c&&out.length<2000;c=c.nextElementSibling){var drawn=c.getClientRects().length>0;var own=/^(tr|img|svg|canvas|video|iframe|input|select|textarea|button|pre)$/i.test(c.tagName);for(var n=c.firstChild;n&&!own;n=n.nextSibling)own=n.nodeType===3&&/\S/.test(n.data);if(drawn&&own)out.push(c);var inner=!own||c.querySelector("p,h1,h2,h3,h4,h5,h6,li")?c:null;if(inner&&(drawn||getComputedStyle(c).display==="contents"))collectBlocks(inner,out);}return out;}function step(by){if(!mode||by===null)return onMouseLeave();var blocks=collectBlocks(document.body,[]);var i=blocks.indexOf(keyEl);if(i<0&&keyEl)i=keyAt;if(i<0)i=blocks.findIndex(function(b){return b.getBoundingClientRect().top>=0;});else i+=by;i=Math.max(0,Math.min(blocks.length-1,i));keyEl=hoverEl=blocks[i]||null;keyAt=i;if(!keyEl)return;keyEl.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});cursorX=cursorY=0;scheduleCursor();var tag=keyEl.tagName.toLowerCase();var label=keyEl.getAttribute("aria-label");var drawn=tag==="svg"||tag==="canvas"||keyEl.getAttribute("role")==="img";var text=(drawn&&label)||visibleText(keyEl)||keyEl.getAttribute("alt")||label||"";port.postMessage({type:"block",text:text.slice(0,300),tag:tag,index:i,count:blocks.length});}function pick(){if(!mode||!keyEl||!keyEl.isConnected)return;var r=keyEl.getBoundingClientRect();var nothing=function(){};onClick({target:keyEl,clientX:Math.max(0,r.left)+Math.min(12,r.width/ 2),clientY:Math.max(0,r.top)+Math.min(12,r.height/ 2),preventDefault:nothing,stopImmediatePropagation:nothing,});}function reportRects(){rafPending=false;if(!port)return;if(selected){var sr=selected.getBoundingClientRect();port.postMessage({type:"selRect",left:sr.left,top:sr.top,w:sr.width,h:sr.height,found:(sr.width>0||sr.height>0)&&document.documentElement.contains(selected),});}var rects=[];for(var i=0;i<pins.length;i++){var p=pins[i];var el=null;try{el=document.querySelector(p.selector);}catch(e){el=null;}if(!el){rects.push({id:p.id,x:0,y:0,found:false});continue;}var r=el.getBoundingClientRect();if(r.width===0&&r.height===0){rects.push({id:p.id,x:0,y:0,found:false});continue;}rects.push({id:p.id,x:r.left+p.pinX*r.width,y:r.top+p.pinY*r.height,found:true,});}var quoteRects=[];if(quotes.length>0){var live=null;for(var qi=0;qi<quotes.length;qi++){var q=quotes[qi];var qr=quoteRanges[q.id];if(qr===undefined){if(live===null){live=(document.body&&document.body.textContent)||"";}var loc=locateQuote(live,q);qr=(loc&&rangeForOffsets(loc.start,loc.end))||null;quoteRanges[q.id]=qr;}var qlr=qr?collectLineRects(qr,80):[];quoteRects.push(qlr.length>0?{id:q.id,found:true,lineRects:qlr}:{id:q.id,found:false,lineRects:[]});}}sentScrollY=window.scrollY||0;port.postMessage({type:"rects",rects:rects,quoteRects:quoteRects,scrollY:sentScrollY,});}function scheduleRects(){if(rafPending)return;rafPending=true;var done=false;function run(){if(done)return;done=true;reportRects();}requestAnimationFrame(run);setTimeout(run,150);}var sentScrollY=0;function scheduleAnchoredRects(){if(selected||pins.length>0||quotes.length>0)scheduleRects();}function setMode(on){mode=!!on;document.documentElement.toggleAttribute("data-cwhr-mode",mode);if(!mode){hoverEl=keyEl=null;clearSelection();}}function setComposing(open){document.documentElement.toggleAttribute("data-cwhr-composing",!!open);}function onPortMessage(ev){var data=ev.data;if(!data)return;if(data.type==="mode")setMode(data.on);else if(data.type==="composing")setComposing(data.open);else if(data.type==="chordLive")chordLive=!!data.on;else if(data.type==="step")step(data.by);else if(data.type==="pick")pick();else if(data.type==="pins"){pins=Array.isArray(data.pins)?data.pins:[];scheduleRects();}else if(data.type==="quotes"){quotes=Array.isArray(data.quotes)?data.quotes:[];quoteRanges=Object.create(null);scheduleRects();}else if(data.type==="clearSelection"){clearSelection();}else if(data.type==="clearTextSel"){var ts=window.getSelection();if(ts)ts.removeAllRanges();hasTextSel=false;}else if(data.type==="restoreScroll"){var ry=Number(data.y);if(isFinite(ry)&&ry>0){window.scrollTo(0,ry);window.addEventListener("load",function(){window.scrollTo(0,ry);});}}}function start(){injectStyle();var channel=new _MessageChannel();port=channel.port1;port.onmessage=onPortMessage;_topPost({type:READY_TYPE,token:"fdaa47d7-dac9-4e19-b560-b68dcb6fae4c"},"*",[channel.port2]);document.addEventListener("mousemove",onMouseMove,true);document.documentElement.addEventListener("mouseleave",onMouseLeave);document.addEventListener("click",onClick,true);function onSelCommit(){reportTextSel(true);}document.addEventListener("mouseup",onSelCommit,true);document.addEventListener("keyup",onSelCommit,true);document.addEventListener("selectionchange",function(){var s=window.getSelection();if(hasTextSel&&(!s||s.isCollapsed))reportTextSel(false);});document.addEventListener("keydown",function(ev){if(ev.key==="Escape"&&port)port.postMessage({type:"dismiss"});if(chordLive&&port&&ev.altKey){var t=ev.composedPath?ev.composedPath()[0]:ev.target;var editable=!!t&&(t.isContentEditable===true||t.tagName==="INPUT"||t.tagName==="TEXTAREA"||t.tagName==="SELECT");if(!editable&&ev.code==="KeyC"&&!ev.metaKey&&!ev.ctrlKey&&!ev.shiftKey)ev.preventDefault();if(!ev.repeat){port.postMessage({type:"chord",key:ev.key,code:ev.code,meta:ev.metaKey,ctrl:ev.ctrlKey,shift:ev.shiftKey,composing:ev.isComposing===true,editable:editable,});}}},true);var textSelPending=false;function scheduleTextSel(){if(textSelPending)return;textSelPending=true;requestAnimationFrame(function(){textSelPending=false;reportTextSel(false);});}function onLayoutChange(){scheduleRects();if(mode&&hoverEl)scheduleCursor();if(hasTextSel)scheduleTextSel();}window.addEventListener("scroll",onLayoutChange,true);window.addEventListener("resize",onLayoutChange);var observer=new MutationObserver(function(){quoteRanges=Object.create(null);scheduleAnchoredRects();if(hasTextSel)scheduleTextSel();});function observe(){if(document.body)observer.observe(document.body,{childList:true,subtree:true});}if(document.body)observe();else document.addEventListener("DOMContentLoaded",observe);setInterval(function(){if((window.scrollY||0)!==sentScrollY)scheduleRects();else scheduleAnchoredRects();},2000);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",start);}else{start();}})();
+</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>108 lithium properties: what a US project file records</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=IBM+Plex+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+:root{--paper:#faf9f4;--ground:#f4f2eb;--ink:#222a2e;--muted:#59656a;--accent:#416f99;--attention:#a34828;--attention-bg:#f6ebe3;--secondary:#a6b4bd;--line:#ccd2d0;--grid:#e0e3df;--mid:#7e8e98;--mono:'IBM Plex Mono',ui-monospace,monospace;--sans:'IBM Plex Sans',system-ui,Arial,sans-serif;--ease:cubic-bezier(.2,.7,.2,1)}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--ground);color:var(--ink);font-family:var(--sans);-webkit-font-smoothing:antialiased}
+button{font-family:inherit;cursor:pointer;color:inherit}
+button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+h1,h2,p{margin:0}
+.mono{font-family:var(--mono)}
+.wrap{max-width:1200px;margin:0 auto;padding:0 40px}
+/* header */
+#top{position:fixed;top:0;left:0;right:0;height:56px;z-index:30;background:var(--paper);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:16px;padding:0 28px}
+.brand{display:flex;align-items:center;gap:10px;border:0;background:none;padding:0;text-align:left}
+.brand b{display:block;font-size:18px;letter-spacing:-.02em;line-height:1.1}.brand b i{font-style:normal;color:var(--accent)}
+.brand small{display:block;font:9px var(--mono);letter-spacing:.14em;color:var(--muted)}
+.info{width:26px;height:26px;margin-left:-6px;border-radius:13px;border:1px solid var(--secondary);background:#fff;color:var(--accent);font:italic 600 14px Georgia,serif;padding:0}
+#now{flex:1;text-align:center;font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#now b{color:var(--ink)}
+.seg{display:flex;border:1px solid var(--line);border-radius:19px;overflow:hidden;background:#fff}
+.seg button{min-height:36px;padding:0 14px;border:0;background:transparent;font-size:13px;font-weight:600;display:flex;align-items:center;gap:7px}
+.seg .sh{display:none}.seg button[aria-pressed=true]{background:var(--ink);color:var(--paper)}
+.pill{min-height:38px;padding:0 16px;border-radius:19px;border:1px solid var(--line);background:#fff;font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px}
+.pill.cta{background:var(--accent);border-color:var(--accent);color:#fff;padding:0 18px}
+#bar{position:fixed;top:56px;left:0;right:0;height:52px;z-index:28;background:var(--ink);box-shadow:0 8px 18px -10px rgba(34,42,46,.45);opacity:0;transform:translateY(-8px);transition:all .22s var(--ease);pointer-events:none}
+#bar.on{opacity:1;transform:none}
+#bar .in{max-width:1120px;margin:0 auto;height:100%;display:flex;align-items:center;gap:14px;padding:0 2px}
+#bar .k{font:600 11px var(--mono);letter-spacing:.1em;color:#9cc0e0;white-space:nowrap}
+#bar .t{font-size:17px;font-weight:700;letter-spacing:-.01em;color:var(--paper);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#bar .r{margin-left:auto;font:11px var(--mono);color:var(--secondary);white-space:nowrap}
+#bar .pg{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(166,180,189,.28)}#bar .pg i{display:block;height:100%;width:0;background:#7fa7cc;transition:width .1s linear}
+#bar .gb{margin-left:auto;pointer-events:none;display:none;align-items:center;gap:6px;min-height:30px;padding:0 8px 0 12px;border-radius:15px;border:1px solid rgba(166,180,189,.55);background:transparent;color:#e3e8eb;font:11px var(--mono);white-space:nowrap}
+#bar.on .gb{pointer-events:auto}#bar.g .gb{display:flex}#bar.g .r{display:none}
+#bar .gb i{width:16px;height:16px;border-radius:8px;border:1px solid #9cc0e0;color:#9cc0e0;font:italic 600 11px Georgia,serif;display:inline-flex;align-items:center;justify-content:center}
+#bar .gb[aria-expanded=true]{background:rgba(250,249,244,.14)}
+#bar .gb.b{border-color:#e8a98a;background:rgba(232,169,138,.2);color:#f7d3bf;font-weight:700}#bar .gb.b i,#bar .gb.cd i{border-color:currentColor;color:inherit}
+#bar .gb.cd{border-color:#e0764b;background:#c4562f;color:#fff;font-weight:700;box-shadow:0 0 0 3px rgba(196,86,47,.3)}
+#gp{position:fixed;top:114px;right:max(12px,calc((100vw - 1120px)/2));width:360px;max-width:calc(100vw - 24px);z-index:44;background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px;box-shadow:0 18px 40px -12px rgba(34,42,46,.35);opacity:0;transform:translateY(-6px);pointer-events:none;transition:all .2s var(--ease)}
+#gp.open{opacity:1;transform:none;pointer-events:auto}
+#gp .t1{display:flex;justify-content:space-between;align-items:center;gap:12px}#gp .t1 span{font:600 10px var(--mono);letter-spacing:.12em;color:var(--muted)}
+#gp .xb{width:26px;height:26px;border-radius:13px;font-size:14px;line-height:1}
+#gp .rule{font-size:14px;line-height:1.45;margin:6px 0 12px}
+#gp .gr{display:grid;grid-template-columns:84px minmax(0,1fr) 52px;gap:10px;align-items:center;padding:5px 0;font:11px var(--mono)}
+#gp .gr u{display:block;height:8px;border-radius:4px;background:#e6e9e7;overflow:hidden}#gp .gr u i{display:block;height:100%;background:var(--accent);border-radius:4px}
+#gp .gr em{font-style:normal;text-align:right;color:var(--muted)}
+#gp .gr.lo{color:var(--attention);font-weight:600}#gp .gr.lo u i{background:var(--attention)}#gp .gr.lo em{color:var(--attention)}
+#gp .wk{font-size:12px;color:var(--muted);margin-top:8px;line-height:1.45}
+#gp .sc{display:flex;gap:6px;margin-top:12px;flex-wrap:wrap}#gp .sc span{font:10px var(--mono);padding:3px 8px;border-radius:11px;border:1px solid var(--line);color:var(--muted)}
+#gp .sc span.cur{background:var(--ink);border-color:var(--ink);color:#fff;font-weight:600}#gp .sc span.cur.att{background:var(--attention);border-color:var(--attention)}
+#gp .nt{font-size:12px;line-height:1.45;margin-top:10px;color:var(--muted)}
+#mtrail{position:fixed;left:16px;top:124px;width:136px;z-index:20;opacity:0;pointer-events:none;transition:opacity .3s var(--ease)}#mtrail.on{opacity:1;pointer-events:auto}
+#mtrail .lbl{font:9px var(--mono);letter-spacing:.14em;color:#8a969b;margin-bottom:8px}
+#mtrail button{display:block;width:100%;text-align:left;border:0;background:transparent;padding:5px 0}#mtrail button.ch{padding:3px 0 3px 12px}
+#mtrail b{display:block;font:600 10px var(--mono);letter-spacing:.06em;color:#8a969b}
+#mtrail span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:11px;line-height:1.3;margin-top:1px;color:var(--muted)}
+#mtrail .cur b{color:var(--accent)}#mtrail .cur span{color:var(--ink);font-weight:600}#mtrail .flag b{color:var(--attention)}
+@media (max-width:1439px){#mtrail{display:none}}
+/* hero */
+#hero{position:relative;overflow:hidden;margin-top:56px;background:var(--ground);border-bottom:2px solid var(--ink)}
+#hero .img{position:absolute;inset:0;background-size:cover;background-position:center;opacity:.05;mix-blend-mode:multiply;pointer-events:none}
+#hero .wrap{position:relative;padding-top:48px;padding-bottom:52px}
+#hero .panel{background:rgba(255,255,255,.3);backdrop-filter:blur(1.5px);border:1px solid rgba(204,210,208,.55);border-radius:16px;padding:44px 48px 40px}
+.kick{font:600 12px var(--mono);letter-spacing:.14em;color:var(--accent)}
+#hero h1{margin:18px 0;font-size:76px;line-height:1;letter-spacing:-.035em;font-weight:700;max-width:1040px}
+#hero .lede{font-size:21px;line-height:1.5;color:var(--muted);max-width:780px}
+.acts{display:flex;gap:12px;margin-top:30px;align-items:center;flex-wrap:wrap}
+.btn{min-height:52px;padding:0 26px;border-radius:26px;border:1px solid var(--ink);background:var(--ink);color:var(--paper);font-size:15px;font-weight:600}
+.btn.alt{background:#fff;border-color:var(--accent);color:var(--accent)}
+.acts span{font-size:13px;color:var(--muted)}
+.tiles{display:flex;gap:12px;margin-top:36px;flex-wrap:wrap}
+.tile{border:1px solid var(--line);background:rgba(250,249,244,.92);border-radius:10px;padding:12px 18px;text-align:left}
+.tile b{display:block;font:600 26px var(--mono)}.tile small{font-size:12px;color:var(--muted)}
+.tile.dash{border:1px dashed var(--accent);background:#fff;color:var(--accent)}.tile.dash small{color:var(--accent);font-weight:500}
+#jump{background:var(--paper);border-bottom:1px solid var(--line)}
+#jump .wrap{padding-top:18px;padding-bottom:18px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#jump span{font-size:12px;color:var(--muted);margin-right:4px}
+.chip{font-size:13px;padding:7px 12px;border-radius:16px;border:1px solid var(--line);background:#fff}
+.chip.sub{margin-left:8px}.chip b{font:600 13px var(--mono)}
+.chip.cur{background:var(--ink);border-color:var(--ink);color:var(--paper)}
+/* sections */
+main .wrap{padding-bottom:100px}
+section.q{scroll-margin-top:124px;margin-top:64px}
+section.q.sub{margin-left:44px;padding-left:24px;border-left:1px solid var(--secondary);margin-top:28px}
+#data{scroll-margin-top:124px;padding-top:56px}
+.head{border-top:3px solid var(--ink);padding-top:22px;padding-bottom:8px}
+.sub .head{border-top-width:1px}
+.head h2,.dh h2{margin:10px 0 14px;font-size:44px;line-height:1.08;letter-spacing:-.025em;font-weight:700;max-width:960px}
+.dh{border-top:3px solid var(--ink);padding-top:22px}
+.dh p{margin:0 0 24px;font-size:17px;line-height:1.55;color:#343d41;max-width:820px}
+.ans{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:16px 20px;max-width:900px}
+.ans small{font:11px var(--mono);letter-spacing:.1em;color:var(--muted)}.ans div{font-size:18px;line-height:1.5;margin-top:4px}
+.tags{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.tag{font:11px var(--mono);padding:4px 10px;border:1px solid var(--line);border-radius:12px;color:var(--muted);background:var(--paper)}
+.tag.g{border-color:var(--accent);color:var(--accent);background:#fff;font-weight:600}.tag.g.warn{border-color:var(--attention);color:var(--attention);background:var(--attention-bg);font-weight:700}.tag.g.strong{background:var(--attention);color:#fff}
+.tg{margin-left:auto;min-height:32px;padding:0 12px;border-radius:16px;border:1px solid var(--line);background:#fff;font-size:12px}
+.tg .tgc{display:none}.q.fold .tg .tgo{display:none}.q.fold .tg .tgc{display:inline}
+.q.fold .tg{min-height:36px;padding:0 16px;border-radius:18px;border-color:var(--accent);color:var(--accent);font-size:13px;font-weight:600}
+.q.fold .head{padding-bottom:4px}.q.fold .rest{display:none}.q.hid{display:none}
+.chip.alltg{margin-left:auto;border-color:var(--accent);color:var(--accent);font-weight:600}
+.full .tg,.full .alltg{display:none}.full .q.fold .rest{display:block}.full .q.hid{display:block}
+.link{min-height:44px;padding:0 18px;border-radius:22px;border:1px solid var(--accent);background:#fff;color:var(--accent);font-size:14px;font-weight:600;white-space:nowrap}
+/* beats */
+.beat{display:grid;grid-template-columns:372px minmax(0,1fr);gap:48px;padding:40px 0;border-bottom:1px solid var(--line);align-items:start}
+.full .beat{padding:30px 0}
+.beat .tx{opacity:.3;transform:translateY(14px);transition:all .6s var(--ease)}
+.beat .cd{background:#fff;border:1px solid var(--line);border-radius:12px;padding:22px;min-height:140px;opacity:.12;transform:translateY(30px);transition:all .75s var(--ease) .1s;min-width:0}
+.beat.on .tx,.beat.on .cd,.full .beat .tx,.full .beat .cd{opacity:1;transform:none}
+.facet{font:600 11px var(--mono);letter-spacing:.1em;color:var(--muted);display:flex;align-items:center;gap:8px}
+.facet i{width:8px;height:8px;border-radius:50%;background:#fff;border:1.5px solid var(--accent);transition:background .4s}
+.beat.on .facet i,.full .facet i{background:var(--accent)}
+.beat h3{font-size:24px;font-weight:700;line-height:1.22;margin:10px 0 12px;letter-spacing:-.015em}
+.beat p{font-size:16px;line-height:1.65;color:#343d41}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
+.c{font:10px var(--mono);padding:3px 8px;border-radius:11px;border:1px solid var(--line);color:var(--muted)}
+.c.s{border-color:var(--attention);color:var(--attention)}.c.d{border-color:#e0c2b2;color:var(--attention);background:var(--attention-bg)}.c.x{border-style:dashed;border-color:var(--secondary)}
+.ct{font-size:14px;font-weight:600;margin-bottom:10px}.cap{font-size:12px;color:var(--muted);margin-top:10px;line-height:1.45}
+.cw{overflow:hidden}.cv{position:relative;width:620px;height:240px;transform-origin:0 0}
+.m{position:absolute;display:block;transition:transform .8s var(--ease),opacity .6s var(--ease);transition-delay:calc(var(--i,0)*70ms)}
+.m.ax{transform-origin:0 50%;transform:scaleX(0)}.m.ay{transform-origin:50% 100%;transform:scaleY(0)}.m.ac{transform-origin:50% 50%;transform:scaleX(0)}.m.af{opacity:0}.m.as{transform-origin:0 50%;transform:rotate(var(--r)) scaleX(0)}
+.beat.on .m.ax,.beat.on .m.ac,.pcard.act .m.ax,.pcard.act .m.ac{transform:scaleX(1)}.beat.on .m.ay,.pcard.act .m.ay{transform:scaleY(1)}.beat.on .m.af,.pcard.act .m.af{opacity:1}.beat.on .m.as,.pcard.act .m.as{transform:rotate(var(--r)) scaleX(1)}
+.full .m{transition:none}.full .m.ax,.full .m.ac{transform:scaleX(1)}.full .m.ay{transform:scaleY(1)}.full .m.af{opacity:1}.full .m.as{transform:rotate(var(--r)) scaleX(1)}
+.lab{position:absolute;font:11px var(--mono);color:var(--muted);white-space:nowrap;transition:opacity .6s var(--ease);transition-delay:calc(var(--i,0)*70ms + .2s)}
+.lab.af{opacity:0}.beat.on .lab.af,.pcard.act .lab.af,.full .lab.af{opacity:1}
+.lab.anno{color:var(--ink);font-weight:500;background:#fff;border:1px solid var(--line);border-radius:4px;padding:3px 7px}
+.lab.cat{font-family:var(--sans);font-size:12px;color:var(--ink);text-align:right}
+.small11{font-size:11px;line-height:1.25}
+.hatch{background:repeating-linear-gradient(45deg,#fff 0 4px,#e6c6b4 4px 7px);border:1.5px dashed var(--attention)}
+.take{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.take div{border:1px solid var(--line);border-radius:10px;padding:14px;background:var(--paper)}.take b{display:block;font:600 28px var(--mono);color:var(--accent)}.take small{display:block;font-size:12px;color:var(--muted);margin-top:4px;line-height:1.35}
+.eyebrow{font:11px var(--mono);letter-spacing:.1em;color:var(--muted);margin-bottom:12px}
+.fl{display:flex;flex-direction:column;gap:10px}
+.fl button{display:flex;align-items:center;gap:14px;text-align:left;padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--paper)}
+.fl b{font:600 12px var(--mono);color:var(--accent);min-width:38px}.fl span{flex:1;font-size:15px;font-weight:500}.fl em{font-style:normal;font-size:13px;color:var(--accent);font-weight:600}
+.note{padding:12px 14px;border:1px dashed var(--secondary);border-radius:10px;font-size:14px;line-height:1.5;color:#343d41;margin-bottom:10px}
+/* pinned-chart mode: chart stage stays centred, content swaps per beat */
+.pin-only{display:none}.pin .pin-only{display:grid}.pin .flow-only{display:none}
+.pgrid{grid-template-columns:372px minmax(0,1fr);gap:48px;align-items:stretch;padding-top:12px}
+.prail{grid-column:2;grid-row:1;position:relative}.ptexts{grid-column:1;grid-row:1}
+.pstage{position:sticky;top:max(124px,calc(50vh - 156px));height:420px}
+.pcard{position:absolute;left:0;top:0;width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;background:#fff;border:1px solid var(--line);border-radius:12px;padding:22px;opacity:0;transition:opacity .35s var(--ease);pointer-events:none;z-index:1}
+.pcard.act{opacity:1;pointer-events:auto;z-index:2}
+.pcard .m{transition:none}.pcard .m.ax,.pcard .m.ac{transform:scaleX(1)}.pcard .m.ay{transform:scaleY(1)}.pcard .m.af{opacity:1}.pcard .m.as{transform:rotate(var(--r)) scaleX(1)}.pcard .lab.af{opacity:1}
+.pb{min-height:470px;padding:40px 0 36px 18px;border-left:3px solid transparent;opacity:.25;transition:opacity .5s var(--ease)}
+.pb:last-child{min-height:340px}.pb.act{opacity:1;border-left-color:var(--accent)}
+.pb h3{font-size:26px;font-weight:700;line-height:1.2;margin:10px 0 12px;letter-spacing:-.015em}.pb p{font-size:17px;line-height:1.65;color:#343d41}
+.pb .facet i{background:var(--accent)}
+/* data summary */
+.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:18px 20px}
+.card.p{background:var(--paper)}
+.df{display:grid;font-size:12px}
+.df span{padding:7px 6px;border-bottom:1px solid var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:var(--mono)}
+.df span.h{font-size:10px;color:var(--muted);letter-spacing:.06em;font-weight:600;background:var(--paper)}
+.df span.n{font-family:var(--sans)}.df span.miss{color:var(--attention);background:var(--attention-bg);font-weight:600;font-size:11px}.df span.one{color:var(--accent);font-weight:600}
+.split{display:flex;height:26px;border-radius:6px;overflow:hidden;border:1px solid var(--line);margin-top:16px}
+.split i{font:11px var(--mono);font-style:normal;display:flex;align-items:center;padding-left:10px;white-space:nowrap;overflow:hidden}
+.split .y{background:var(--accent);color:#fff;width:0;transition:width .8s var(--ease)}.split .n{flex:1;background:var(--paper)}
+#datab.on .split .y,.full .split .y{width:var(--w)}
+.grid4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-top:14px}
+.grid2{display:grid;grid-template-columns:1.1fr 1fr;gap:14px;margin-top:14px}
+.mini .t{font-size:14px;font-weight:600}.mini .s{font-size:11px;color:var(--muted);margin:2px 0 12px}
+.hb{margin-bottom:9px}.hb div{display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px}.hb em{font:normal 11px var(--mono);color:var(--muted)}
+.hb u{display:block;height:8px;background:#e8e6df;border-radius:4px;overflow:hidden}.hb u i{display:block;height:100%;width:0;background:var(--accent);border-radius:4px;transition:width .8s var(--ease)}
+.hb.hot i{background:var(--attention)}.hb.hot span{color:var(--attention);font-weight:600}
+#datab.on .hb u i,.full .hb u i{width:var(--w)}
+.hist{display:flex;align-items:flex-end;gap:4px;height:112px}.hist div{flex:1;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center}
+.hist em{font:normal 9px var(--mono);color:var(--muted);margin-bottom:2px}.hist i{display:block;width:100%;max-width:26px;height:0;background:var(--accent);border-radius:3px 3px 0 0;transition:height .8s var(--ease)}
+#datab.on .hist i,.full .hist i{height:var(--h)}
+.hl{display:flex;gap:4px;margin-top:4px}.hl span{flex:1;text-align:center;font:9px var(--mono);color:var(--muted)}
+.qrow{display:grid;grid-template-columns:90px 1fr 48px;gap:10px;align-items:center;font-size:12px;margin-bottom:6px}
+.qrow code{font-family:var(--mono)}.qrow u{height:8px;background:#e8e6df;border-radius:4px;display:block}.qrow u i{display:block;height:100%;width:0;border-radius:4px;background:var(--accent);transition:width .8s var(--ease)}
+.qrow.lo u i{background:var(--attention)}.qrow.mid u i{background:var(--mid)}.qrow span{text-align:right;font:11px var(--mono);color:var(--muted)}.qrow.lo span{color:var(--attention);font-weight:600}
+#datab.on .qrow u i,.full .qrow u i{width:var(--w)}
+.gt{display:grid;gap:6px;font:12px var(--mono);align-items:center;margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}
+.gt .m2{color:var(--muted)}
+.pillw{font:600 11px var(--mono);padding:4px 10px;border-radius:12px;border:1px solid var(--attention);color:var(--attention);background:var(--attention-bg)}
+.cl{display:grid;grid-template-columns:1.1fr 40px 1.4fr;font-size:12px;border-top:1px solid var(--ink)}
+.cl b,.cl span{padding:8px 4px;border-bottom:1px solid var(--line)}.cl span.n{font-family:var(--mono)}.cl span.sem{color:var(--attention);font-weight:600}
+.fine{font-size:12px;color:var(--muted);line-height:1.5}
+.demo{font-size:11px;line-height:1.45;color:var(--muted);border:1px dashed var(--secondary);padding:8px 10px;border-radius:8px}
+#datab{opacity:.15;transform:translateY(24px);transition:all .7s var(--ease)}#datab.on,.full #datab{opacity:1;transform:none}
+.end{margin-top:56px;padding:28px 30px;border:1px solid var(--line);background:var(--paper);border-radius:12px;display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap}
+footer{border-top:1px solid var(--line);background:var(--paper)}
+footer .wrap{padding-top:26px;padding-bottom:26px;display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap}
+footer .b{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:700}footer .b i{font-style:normal;color:var(--accent)}footer .b span{font-size:12px;font-weight:400;color:var(--muted)}
+/* trail + about */
+#trail{position:fixed;top:56px;right:0;bottom:0;width:420px;max-width:100%;padding:18px 20px;background:var(--paper);border-left:1px solid var(--line);box-shadow:-12px 0 32px rgba(34,42,46,.12);z-index:40;display:flex;flex-direction:column;transform:translateX(110%);transition:transform .45s var(--ease)}
+#trail.open{transform:none}
+#trail .list{display:flex;flex-direction:column;gap:6px;overflow-y:auto;flex:1;padding-right:4px}
+.node{width:100%;display:flex;flex-direction:column;text-align:left;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:#fff;min-height:44px}
+.node.cur{border-color:var(--accent);background:#e7eef5}.node.sub{margin-left:26px;width:calc(100% - 26px)}
+.node small{display:flex;justify-content:space-between;gap:6px;font:10px var(--mono);letter-spacing:.06em;color:var(--muted)}.node span{font-size:14px;font-weight:600;line-height:1.3;margin-top:3px}
+.xb{width:36px;height:36px;border-radius:18px;border:1px solid var(--line);background:#fff;font-size:16px}
+#about{position:fixed;left:max(12px,calc((100vw - 1220px)/2));top:62px;width:min(1220px,calc(100vw - 24px));max-height:calc(100vh - 76px);overflow-y:auto;padding:18px 20px;background:var(--paper);border:1px solid var(--line);border-radius:12px;box-shadow:0 18px 48px rgba(34,42,46,.22);z-index:45;opacity:0;transform:translateY(-8px);pointer-events:none;transition:all .25s var(--ease)}
+.abg{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:26px;align-items:start}
+#about.open{opacity:1;transform:none;pointer-events:auto}
+#about .fw{border:1px solid var(--line);border-radius:8px;background:#fff;padding:8px}#about .fw svg{width:100%;height:auto;max-height:calc(100vh - 150px);display:block}
+#about .al{color:var(--accent);font-weight:600;font-size:12px;text-decoration:none;border-bottom:1px solid var(--secondary)}
+.tile.fwt{display:flex;align-items:center;gap:14px;padding:8px 18px 8px 12px;cursor:pointer}.tile.fwt span{display:block}.tile.fwt small{display:block}.tile.fwt .eb{font:10px var(--mono);letter-spacing:.1em;color:var(--muted)}.tile.fwt .tt{font:700 15px var(--sans);margin-top:2px}.tile.fwt .go{color:var(--accent);font-weight:600;margin-top:2px}
+#about dl{display:grid;grid-template-columns:110px 1fr;gap:4px 12px;margin:12px 0 0;font-size:12px;border-top:1px solid var(--ink);padding-top:8px}#about dt{font-weight:700;padding:3px 0}#about dd{margin:0;padding:3px 0;color:var(--muted)}
+#toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(20px);opacity:0;background:var(--ink);color:var(--paper);font-size:13px;padding:12px 18px;border-radius:10px;z-index:60;pointer-events:none;transition:all .3s var(--ease)}#toast.on{opacity:1;transform:translateX(-50%)}
+@media (max-width:700px){.seg svg{display:none}.brand span,#top .lg{display:none}.seg .sh{display:inline}.seg .lg{display:none}.seg button{padding:0 8px;font-size:11px}.pill{padding:0 12px}#top{gap:6px;padding:0 10px}#hero h1{font-size:36px}}
+@media (max-width:1000px){.pin .pin-only{display:block}.prail{display:contents}.pstage{top:112px;height:330px;z-index:5}.pb{min-height:380px;padding-left:12px}#hero h1{font-size:44px}#hero .panel{padding:28px 22px}.beat{grid-template-columns:1fr;gap:20px}.grid4,.grid2{grid-template-columns:1fr}.wrap{padding:0 18px}#now,.brand small{display:none}.seg button{padding:0 9px}#top{gap:8px;padding:0 12px}section.q.sub{margin-left:12px;padding-left:12px}.abg{grid-template-columns:1fr}.head h2,.dh h2{font-size:32px}.df{overflow-x:auto}}
+@media print{.pin-only{display:none!important}body.pin .flow-only{display:block!important}#top,#bar,#mtrail,#gp,#trail,#about,#jump,.tg{display:none!important}#hero{margin-top:0}.beat .tx,.beat .cd,#datab{opacity:1!important;transform:none!important}.m{transition:none!important}.m.ax,.m.ac{transform:scaleX(1)!important}.m.ay{transform:scaleY(1)!important}.m.af,.lab.af{opacity:1!important}.m.as{transform:rotate(var(--r)) scaleX(1)!important}.q.hid{display:block!important}.q.fold .rest{display:block!important}.split .y{width:var(--w)!important}.hb u i,.qrow u i{width:var(--w)!important}.hist i{height:var(--h)!important}}
+</style>
+<style>.__cwhr-sel{outline:1px solid hsl(40 70% 40%) !important;outline-offset:0;}html[data-cwhr-mode]:not(#__cwhr_),html[data-cwhr-mode] :not(#__cwhr_){cursor:url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'24'%20height%3D'24'%20viewBox%3D'0%200%2024%2024'%3E%3Cpath%20d%3D'M12%20.5h0A11.5%2011.5%200%200%201%2023.5%2012v0A11.5%2011.5%200%200%201%2012%2023.5H2.5a2%202%200%200%201-2-2V12A11.5%2011.5%200%200%201%2012%20.5Z'%20fill%3D'%23fff'%20stroke%3D'rgba(0%2C0%2C0%2C0.22)'%20stroke-width%3D'1'%2F%3E%3C%2Fsvg%3E") 1 23, url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACjklEQVR4AbRWS2gaURR9TGpiFTUEWpKQkA+EruqizWcRSBRT/G8KKpXiyo0ra1fVNiDFLmypFUo3iht/iO4Uay1FGwtFECl1p6KWLly4CGqrSMTY+wRFQ7WhGYd7Zu697845b+7M8B6BJh+UxcXFG3a7XeTxeHQAC+C12+1+ZLPZhHgMbp8FjLWxAkaj8U48Hg8lEomfIpEoLBaLLTKZTAd4LJFI3kD8HsZ+xGKxoMFgYI9T+JvAtUAg8FylUn3hcDj8ra0t6vLyMmKxWIhCofSAfZyDMRqXy+Wr1eqvPp/vKYjMAEZsRMDpdN6MRCKf+Xz+8cbGBm2kckIAtXShUGgKh8Mnfr9/Ybh0IKDT6a4vLS19EggE+wwGY7jmUj6TyUTQyv35+fmP0MbBexkISKVS+97e3u1LsU0oAo67Go3G1i/pCZjN5t3Nzc0H/zPzPlH/ip8EWvbQYrHs4hwWmN3e3n62traGfZy7MtbX12fYbPYTIKIQOzs7C6urq/cgINVWVlaO4EtjEXq9nken06mksgMZtJthtVp5xNzcHBsEIEWu0Wg0RKVS2USz2WTigFx6hPCkMTfRarXgB6WQzd/j63Q6bdK+nB7j0KnRaCCCIMpTE4D2oEql8m1qAvV6/VSr1U5PIJvN+qFjv6fyBIVC4ZfD4XgJAmekC9RqNZROp1+FQqESCCDSBWCVO1EoFC8wOQZpAnjm0Wj0O/xX94H4HNAzotvtNnreFU6lUgllMplAMpnclcvlp8NURC6Xi8BLGc5N9NvtNqpWq6hcLqN8Pn8OLUkAMe/g4EAOG4WzizcTJpPpA6zFIpfL9Ra2I45/IRgM2lKp1LtisXjs9XpvHR4eHimVythF4n78BwAA//8r8OPFAAAABklEQVQDAPCY8Oae0TJxAAAAAElFTkSuQmCC") 1 23, default !important;}html[data-cwhr-mode][data-cwhr-composing]:not(#__cwhr_),html[data-cwhr-mode][data-cwhr-composing] :not(#__cwhr_){cursor:default !important;}</style></head>
+<body id="artifacts-component-root-html" class="">
+<div id="app"></div>
+<div id="toast"></div>
+<script id="spec" type="application/json">{"meta": {"kicker": "NARRATIVE INQUIRY · US LITHIUM PROPERTIES", "title": "108 lithium properties: what a US project file records", "lede": "A list of active US lithium mining properties with stage, location, controlling company and county measures.", "dataset": "lithium_USA_final_March26.csv", "author": "Sid Thakur", "year": 2026, "footer_note": "Data: compiled mainly from S&P Global with public reports and company sources", "page_file": "coinquiry-lithium-story.html"}, "stats": [{"v": "108", "l": "properties · 130 company rows"}, {"v": "82 · 76%", "l": "in early exploration"}], "summary": {"headline": "What is in the file", "lead": "130 rows, one per company involvement in a property, collapsed to 108 properties so shared projects count once. A sample is below, then who is in the file, then how far to trust it.", "frame": {"note": "DATA FRAME · FIRST 6 OF 108 PROPERTIES · 8 OF MANY COLUMNS", "grain": "grain: property · key: Property ID", "columns": ["Id", "State", "Stage", "Property", "County", "Controller HQ", "Vuln. pct", "Start"], "rows": [[79246, "California", "Under construction", "Fort Cady", "San Bernardino", "United States", 0.89, 2026], [81824, "Nevada", "Target outline", "Salt Wells", "Churchill", "United States", 0.63, null], [88380, "Nevada", "Reserves development", "Clayton Valley", "Esmeralda", "Canada", 0.91, null], [87978, "Nevada", "Exploration", "Salt Wells", "Churchill", "Canada", 0.63, null], [37603, "North Carolina", "Prefeasibility", "Kings Mountain", "Cleveland", "United States", 0.85, 2026], [37600, "Nevada", "Operating", "Silver Peak", "Esmeralda", "United States", 0.91, 1967]], "cols": "52px 108px 144px minmax(0,1fr) 112px 112px 66px 74px"}, "split": {"pct": 75.9, "yes": "82 early exploration · 76%", "no": "26 further along"}, "minis": [{"title": "State", "sub": "9 states", "rows": [{"l": "Nevada", "v": 69}, {"l": "California", "v": 9}, {"l": "Arizona", "v": 9}, {"l": "Utah", "v": 8}, {"l": "Other 5", "v": 13}]}, {"title": "Controller headquarters", "sub": "company with >50% control", "rows": [{"l": "Canada", "v": 51}, {"l": "Australia", "v": 28}, {"l": "United States", "v": 14}, {"l": "British Virgin Is.", "v": 5}, {"l": "Missing", "v": 10, "hot": true}]}, {"title": "Stage group", "sub": "10 labels in 3 groups", "rows": [{"l": "Early", "v": 82}, {"l": "Studies", "v": 16}, {"l": "Feasibility+", "v": 10}]}], "hist": {"title": "County vulnerability", "sub": "percentile, 108 properties", "bins": [{"l": "≤.25", "v": 3}, {"l": ".50", "v": 8}, {"l": ".75", "v": 26}, {"l": "1.0", "v": 71}], "note": "Column not defined in the data dictionary"}, "quality": {"grade": "D", "blurb": "The whole file is D because several columns are mostly blank. Each question is graded on its own columns instead (A or B). Grades measure completeness, not how current the data is.", "columns": [{"n": "Development stage", "p": 100}, {"n": "State", "p": 100}, {"n": "County", "p": 100}, {"n": "County vulnerability", "p": 100}, {"n": "Controller headquarters", "p": 90.7}, {"n": "Start year (9 advanced projects)", "p": 100}, {"n": "Extraction type (specified)", "p": 38.9}, {"n": "Resource value", "p": 22.2}, {"n": "Start year (all properties)", "p": 18.5}], "checks": [{"label": "Original", "complete": 2.3, "valid": 100, "unique": 100, "fresh": "n/a", "grade": "D"}, {"label": "Cleaned", "complete": 18.5, "valid": 100, "unique": 100, "fresh": "n/a", "grade": "D"}]}, "cleaning": {"rows": [{"a": "Company rows", "n": 22, "t": "130 rows collapsed to 108 properties", "semantic": true}, {"a": "Stage synonyms", "n": 2, "t": "Under Construction and Preproduction labels merged", "semantic": true}, {"a": "Stray spaces", "n": 1, "t": "Trailing spaces in a stage label trimmed"}, {"a": "Extraction type conflict", "n": 1, "t": "First company row used", "semantic": true}], "found_by": "The profiler reported no invalid values; the stage synonyms and shared-property rows were found by review. 'Original' completeness is the least filled raw column (Royalty)."}, "gaps": "No snapshot date, history, water use, costs, prices, demand or production volumes. Inactive projects were removed. The data dictionary does not define the county vulnerability column.", "demo_note": "External statements were checked on 8 December 2026 and are marked 'verify': lithiumamericas.com (Thacker Pass, 11 Nov), SEC filings (5E/Fort Cady, 17 Sep; CTR/Hell's Kitchen, 1 Oct; ioneer, 27 Oct; Elevra, 17 Nov), indexbox.io (Smackover, 3 Nov), centurylithium.com (Angel Island), miningweekly.com (Paradox/Green River, 31 Jul), en.wikipedia.org (Big Sandy)."}, "questions": [{"id": "Q1", "parent": null, "text": "How far along is the US lithium pipeline?", "scope": ["Development stage"], "grade": "A", "answer": "Mostly early: 82 of 108 properties (76%) are still in early exploration.", "open": ["How fast properties move between stages is not in this file."], "beats": [{"facet": "Answer", "head": "Three in four properties are still exploring.", "text": "82 of 108 properties are grassroots, exploration or target outline. 16 more are defining reserves or studying feasibility. Only 10 are at feasibility or beyond, and that includes the one listed as operating.", "chips": [{"t": "n = 108", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "Properties by stage group", "caption": "One bar per group; counts of properties.", "o": {"items": [{"l": "Early exploration", "v": 82, "hot": true}, {"l": "Reserves / prefeasibility", "v": 16}, {"l": "Feasibility or later", "v": 10}], "max": 90, "ticks": [0, 30, 60, 90], "L": 170}}}, {"facet": "Evidence", "head": "The weight sits at exploration and target outline.", "text": "Exploration (39) and target outline (38) are 77 of the 108. Past reserve development (10) and prefeasibility (6), each later step holds five properties or fewer.", "chips": [{"t": "10 stage labels", "kind": "n"}], "visual": {"kind": "chart", "type": "vbars", "title": "Properties by detailed stage", "caption": "Earliest stage at left.", "o": {"items": [{"l": "Grass", "v": 5}, {"l": "Explore", "v": 39}, {"l": "Target", "v": 38}, {"l": "Reserves", "v": 10}, {"l": "Prefeas", "v": 6}, {"l": "Feas start", "v": 1}, {"l": "Feas done", "v": 4}, {"l": "Planned", "v": 1}, {"l": "Building", "v": 3}, {"l": "Operating", "v": 1}], "max": 45, "ticks": [0, 15, 30, 45]}}}, {"facet": "Context", "head": "This is a list of active properties only.", "text": "The data dictionary says inactive projects were removed before the file was assembled. So the file shows what is still alive, not how many ideas were dropped along the way. It cannot give a success rate.", "chips": [{"t": "130 rows → 108 properties", "kind": "n"}, {"t": "inactive removed", "kind": "d"}], "visual": {"kind": "chart", "type": "hbars", "title": "Rows in the file versus properties", "caption": "A property appears once per participating company.", "o": {"items": [{"l": "Company rows", "v": 130, "c": "sec"}, {"l": "Properties", "v": 108}], "max": 140, "ticks": [0, 50, 100], "L": 130}}}, {"facet": "Anomalies & outliers", "head": "One operating property, listed since 1967.", "text": "Silver Peak in Nevada is the only property marked operating, with a 1967 production start. It is a real record, not a typo as far as the file shows, and it sits far from every other date.", "chips": [{"t": "single case", "kind": "s"}], "visual": {"kind": "chart", "type": "hbars", "title": "Properties at the far end of the pipeline", "caption": "Feasibility complete or later.", "o": {"items": [{"l": "Feasibility complete", "v": 4}, {"l": "Construction planned", "v": 1}, {"l": "Under construction", "v": 3}, {"l": "Operating", "v": 1, "hot": true}], "max": 5, "ticks": [0, 1, 2, 3, 4, 5], "L": 170}}}, {"facet": "Uncertainty & data issues", "head": "Stage labels are complete but dated.", "text": "Every property has a stage. The share still exploring has a 95% interval of 67% to 83% if you treat the file as a sample. The larger risk is age: the snapshot date is not recorded, and some stages no longer match company statements (see question 4.1).", "chips": [{"t": "2 synonym labels merged", "kind": "d"}, {"t": "snapshot undated", "kind": "d"}], "visual": {"kind": "chart", "type": "range", "title": "Early-exploration share", "caption": "Dot = observed share; line = 95% Wilson interval.", "o": {"items": [{"l": "All properties", "k": 82, "n": 108}], "min": 0, "max": 145, "L": 130}}}, {"facet": "Counterfactual", "head": "If one in ten early properties advanced, the late group would nearly double.", "text": "If 8 of the 82 early properties reached feasibility, the group at feasibility or later would go from 10 to 18. This is conditional arithmetic, not a forecast; the file has no history of how often properties advance.", "chips": [{"t": "conditional", "kind": "s"}, {"t": "no causal basis", "kind": "s"}], "visual": {"kind": "chart", "type": "vbars", "title": "Feasibility or later: observed vs conditional", "caption": "Hatched = hypothetical.", "o": {"items": [{"l": "Observed", "v": 10}, {"l": "If 1 in 10 early advance", "v": 18, "hatch": true}], "max": 20, "ticks": [0, 10, 20]}}}, {"facet": "Challenge", "head": "A long early tail may be normal for exploration.", "text": "Someone could say any minerals pipeline is mostly early-stage, so 76% is not remarkable. The file has no other commodity or earlier year to compare against.", "chips": [{"t": "Reflection · from the framework", "kind": "x"}], "visual": {"kind": "notes", "title": "THE CHALLENGE", "items": ["Objection: 76% early may be ordinary for a mining pipeline.", "Rests on: there being no benchmark in the file.", "Would overturn it: comparable stage mix for another commodity, or for lithium in an earlier year."]}}, {"facet": "What this changes", "head": "Count projects and supply separately.", "text": "A long list of properties is not a list of mines. Near-term questions concern the 10 at feasibility or later.", "chips": [], "visual": {"kind": "take", "tiles": [{"v": "82", "l": "early exploration"}, {"v": "10", "l": "feasibility or later"}, {"v": "1", "l": "listed as operating"}]}}]}, {"id": "Q1.1", "parent": "Q1", "text": "Where is it, and is Nevada any further along?", "scope": ["Development stage", "State", "County"], "grade": "A", "answer": "Nevada holds 69 of 108 properties, and its early share (77%) is about the same as elsewhere (74%).", "open": ["Resource size by county cannot be compared: values are mostly blank."], "beats": [{"facet": "Answer", "head": "Nevada has the numbers, not the maturity.", "text": "Nevada holds 69 of 108 properties. 53 of them (77%) are early exploration, against 29 of 39 (74%) in the other eight states.", "chips": [{"t": "n = 69 and 39", "kind": "n"}], "visual": {"kind": "chart", "type": "range", "title": "Early-exploration share, Nevada vs elsewhere", "caption": "Lines are 95% Wilson intervals.", "o": {"items": [{"l": "Nevada", "k": 53, "n": 69}, {"l": "Other 8 states", "k": 29, "n": 39}], "min": 0, "max": 145, "L": 130}}}, {"facet": "Evidence", "head": "Nevada has 4 of the 10 most advanced.", "text": "By count, Nevada has the most properties at feasibility or later (4). California has 2, and Arizona, Utah and the other five states share the remaining 4.", "chips": [{"t": "feasibility or later = 10", "kind": "n"}], "visual": {"kind": "chart", "type": "pairs", "title": "Early vs feasibility-or-later, by state", "caption": "Counts of properties.", "o": {"la": "Early", "lb": "Feasibility+", "max": 60, "ticks": [0, 30, 60], "L": 120, "rows": [{"l": "Nevada", "a": 53, "b": 4}, {"l": "California", "a": 7, "b": 2}, {"l": "Arizona", "a": 7, "b": 1}, {"l": "Utah", "a": 6, "b": 1}, {"l": "Other 5", "a": 9, "b": 2}]}}}, {"facet": "Context", "head": "One county holds a third of the national total.", "text": "Esmeralda County alone has 37 properties and Nye County 13. 33 counties have at least one, and 16 of them have exactly one.", "chips": [{"t": "33 counties", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "Counties with the most properties", "caption": "Top five of 33.", "o": {"items": [{"l": "Esmeralda, NV", "v": 37, "hot": true}, {"l": "Nye, NV", "v": 13}, {"l": "Imperial, CA", "v": 5}, {"l": "Lander, NV", "v": 4}, {"l": "Churchill, NV", "v": 3}], "max": 40, "ticks": [0, 10, 20, 30, 40]}}}, {"facet": "Anomalies & outliers", "head": "Esmeralda is less early than the rest of Nevada.", "text": "25 of Esmeralda's 37 properties (68%) are early, against 28 of 32 (88%) in the rest of Nevada. The intervals overlap slightly, so read it as a lead to check.", "chips": [{"t": "signal: exception", "kind": "s"}], "visual": {"kind": "chart", "type": "range", "title": "Early share inside Nevada", "caption": "95% Wilson intervals.", "o": {"items": [{"l": "Esmeralda", "k": 25, "n": 37, "hot": true}, {"l": "Rest of Nevada", "k": 28, "n": 32}], "min": 0, "max": 145, "L": 130}}}, {"facet": "Uncertainty & data issues", "head": "Small states cannot be ranked.", "text": "California and Arizona have 9 properties each, Utah 8. Oregon, New Mexico, North Carolina, Arkansas and South Dakota have 13 between them and are grouped. Differences among these states are too small to rank.", "chips": [{"t": "5 states grouped", "kind": "d"}], "visual": {"kind": "chart", "type": "hbars", "title": "Properties by state group", "caption": "Counts.", "o": {"items": [{"l": "Nevada", "v": 69}, {"l": "California", "v": 9}, {"l": "Arizona", "v": 9}, {"l": "Utah", "v": 8}, {"l": "Other 5 states", "v": 13, "c": "sec"}], "max": 78, "ticks": [0, 25, 50, 75]}}}, {"facet": "Counterfactual", "head": "At the rate of other states, Nevada would have 2 fewer early properties.", "text": "Applying the other states' 74% early share to Nevada's 69 gives about 51 early properties instead of 53. Conditional arithmetic: the gap is very small.", "chips": [{"t": "conditional", "kind": "s"}], "visual": {"kind": "chart", "type": "vbars", "title": "Nevada early properties: observed vs conditional", "caption": "Hatched = hypothetical.", "o": {"items": [{"l": "Observed", "v": 53}, {"l": "At other states' share", "v": 51.3, "vl": "≈51", "hatch": true}], "max": 60, "ticks": [0, 30, 60]}}}, {"facet": "Challenge", "head": "Property counts may overstate Nevada's weight.", "text": "A property can be a small claim block or a large deposit. Counting each as one may exaggerate places where many small claims sit side by side. Resource size is recorded for only 24 of 108.", "chips": [{"t": "Reflection · from the framework", "kind": "x"}], "visual": {"kind": "notes", "title": "THE CHALLENGE", "items": ["Objection: counts treat every property as equal.", "Rests on: property count standing in for resource size.", "Would overturn it: resource tonnage for all properties showing the weight lies elsewhere."]}}, {"facet": "What this changes", "head": "Nevada is the centre of activity, not of readiness.", "text": "Being in the busiest state says little about how close a property is to producing.", "chips": [], "visual": {"kind": "take", "tiles": [{"v": "69", "l": "Nevada properties"}, {"v": "37", "l": "in Esmeralda County"}, {"v": "77% vs 74%", "l": "early share, NV vs others"}]}}]}, {"id": "Q2", "parent": null, "text": "Who controls the pipeline?", "scope": ["Controller headquarters"], "grade": "B", "answer": "84 of 98 majority controllers (86%) are headquartered outside the US.", "open": ["Shareholders and offtake buyers are not in this file."], "beats": [{"facet": "Answer", "head": "Most majority controllers are based abroad.", "text": "Of 98 properties with a company holding more than 50% control, Canada has 51, Australia 28, the United States 14 and the British Virgin Islands 5.", "chips": [{"t": "n = 98", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "Properties by controller headquarters", "caption": "US in rust.", "o": {"items": [{"l": "Canada", "v": 51}, {"l": "Australia", "v": 28}, {"l": "United States", "v": 14, "hot": true}, {"l": "British Virgin Is.", "v": 5}], "max": 60, "ticks": [0, 20, 40, 60]}}}, {"facet": "Evidence", "head": "Canada and Australia together hold 79.", "text": "The two countries control 79 of the 98. The share headquartered outside the US is 86%, with a 95% interval of 77% to 91%.", "chips": [{"t": "84 of 98", "kind": "n"}], "visual": {"kind": "chart", "type": "range", "title": "Share controlled from outside the US", "caption": "95% Wilson interval.", "o": {"items": [{"l": "Abroad", "k": 84, "n": 98}], "min": 0, "max": 145, "L": 110}}}, {"facet": "Context", "head": "Headquarters is not ownership of shares.", "text": "The field records where the controlling company is headquartered. It does not say who owns that company's shares, where the lithium will be processed, or who will buy it.", "chips": [{"t": "headquarters only", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "What the control figure covers", "caption": "10 properties have no majority controller.", "o": {"items": [{"l": "Majority controller", "v": 98}, {"l": "None recorded", "v": 10, "c": "sec"}], "max": 110, "ticks": [0, 50, 100], "L": 150}}}, {"facet": "Anomalies & outliers", "head": "Partners can sit behind a 100% figure.", "text": "External context, to verify: Thacker Pass, recorded as 100% Canadian-controlled, is a joint venture with General Motors (Lithium Americas update, November 2026).", "chips": [{"t": "external: verify", "kind": "x"}, {"t": "signal: file may understate partners", "kind": "s"}], "visual": {"kind": "chart", "type": "hbars", "title": "Advanced properties by controller headquarters", "caption": "10 properties at feasibility or later.", "o": {"items": [{"l": "United States", "v": 3}, {"l": "Canada", "v": 3}, {"l": "Australia", "v": 3}, {"l": "None recorded", "v": 1, "c": "sec"}], "max": 4, "ticks": [0, 1, 2, 3, 4]}}}, {"facet": "Uncertainty & data issues", "head": "Grade B: 10 properties have no controller.", "text": "8 of the 10 have no ownership figure and 2 show 25% or less. Headquarters countries were gathered by automated scraping, according to the data dictionary, so individual entries may be wrong.", "chips": [{"t": "10 of 108 missing", "kind": "d"}, {"t": "scraped field", "kind": "d"}], "visual": {"kind": "chart", "type": "hbars", "title": "Completeness of the controller field", "caption": "Share of 108 properties (%).", "o": {"items": [{"l": "Filled", "v": 90.7, "vl": "90.7%"}, {"l": "Missing", "v": 9.3, "vl": "9.3%", "hot": true}], "max": 100, "ticks": [0, 50, 100]}}}, {"facet": "Counterfactual", "head": "Whatever the 10 unknowns are, the majority stays abroad.", "text": "If all 10 were US-based, the abroad share of all 108 would be 78%. If all were based abroad, it would be 87%. Conditional arithmetic on the missing values.", "chips": [{"t": "conditional", "kind": "s"}], "visual": {"kind": "chart", "type": "vbars", "title": "Abroad share of all 108 (%)", "caption": "Hatched = hypothetical bounds.", "o": {"items": [{"l": "If 10 are US", "v": 77.8, "vl": "78%", "hatch": true}, {"l": "Of 98 known", "v": 85.7, "vl": "86%"}, {"l": "If 10 are abroad", "v": 87.0, "vl": "87%", "hatch": true}], "max": 100, "ticks": [0, 50, 100]}}}, {"facet": "Challenge", "head": "A Canadian address may not mean foreign money.", "text": "Many junior explorers list in Canada or Australia whatever their investor base. The file cannot separate a listing address from where capital and decisions come from.", "chips": [{"t": "Reflection · from the framework", "kind": "x"}], "visual": {"kind": "notes", "title": "THE CHALLENGE", "items": ["Objection: headquarters may say little about real control.", "Rests on: the headquarters field standing for control.", "Would overturn it: shareholder data showing mostly US investors behind these companies."]}}, {"facet": "What this changes", "head": "Read it as where the companies sit.", "text": "The finding supports 'run from abroad on paper', not 'funded by foreign governments' or similar claims.", "chips": [], "visual": {"kind": "take", "tiles": [{"v": "86%", "l": "controllers based abroad"}, {"v": "51", "l": "Canada"}, {"v": "14", "l": "United States"}]}}]}, {"id": "Q2.1", "parent": "Q2", "text": "Are US-controlled properties further along?", "scope": ["Controller headquarters", "Development stage"], "grade": "B", "answer": "Possibly: 57% are early-stage against 79% for foreign-controlled, but only 14 are US-controlled and the intervals overlap.", "open": ["When each company acquired its site is not in this file."], "beats": [{"facet": "Answer", "head": "They look further along, on thin evidence.", "text": "8 of 14 US-controlled properties (57%) are early exploration, against 66 of 84 (79%) controlled from abroad.", "chips": [{"t": "n = 14 and 84", "kind": "n"}], "visual": {"kind": "chart", "type": "pairs", "title": "Early vs feasibility-or-later share by controller (%)", "caption": "Studies stage is the remainder.", "o": {"la": "Early", "lb": "Feasibility+", "unit": "%", "max": 100, "ticks": [0, 50, 100], "rows": [{"l": "US (14)", "a": 57.1, "b": 21.4}, {"l": "Abroad (84)", "a": 78.6, "b": 7.1}]}}}, {"facet": "Evidence", "head": "3 of 14 against 6 of 84 at the late end.", "text": "At feasibility or later, US-controlled properties number 3 (21%) and foreign-controlled 6 (7%).", "chips": [{"t": "late-stage n = 9", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "Share at feasibility or later (%)", "caption": "Counts in labels.", "o": {"items": [{"l": "US (3 of 14)", "v": 21.4, "vl": "21%"}, {"l": "Abroad (6 of 84)", "v": 7.1, "vl": "7%", "c": "mid"}], "max": 30, "ticks": [0, 10, 20, 30], "L": 150}}}, {"facet": "Context", "head": "The three US ones include the only operator.", "text": "They are Silver Peak (operating), Fort Cady and Big Sandy. Without Silver Peak, a mine listed since 1967, the US late-stage count is 2 of 13.", "chips": [{"t": "long-standing asset", "kind": "s"}], "visual": {"kind": "chart", "type": "vbars", "title": "US-controlled at feasibility or later", "caption": "With and without the old operating mine.", "o": {"items": [{"l": "All (of 14)", "v": 3}, {"l": "Without Silver Peak (of 13)", "v": 2}], "max": 4, "ticks": [0, 2, 4]}}}, {"facet": "Anomalies & outliers", "head": "The most advanced new build is not US-controlled.", "text": "Thacker Pass (listed as Lithium Nevada) is recorded as Canadian-controlled. External context, to verify: it is the one project confirmed under construction in late 2026.", "chips": [{"t": "external: verify", "kind": "x"}], "visual": {"kind": "chart", "type": "hbars", "title": "Feasibility or later, by controller", "caption": "Counts.", "o": {"items": [{"l": "United States", "v": 3}, {"l": "Canada", "v": 3, "hot": true}, {"l": "Australia", "v": 3}, {"l": "Unknown", "v": 1, "c": "sec"}], "max": 4, "ticks": [0, 1, 2, 3, 4]}}}, {"facet": "Uncertainty & data issues", "head": "The intervals overlap widely.", "text": "The US early share could plausibly be anywhere from 33% to 79%; the foreign share 69% to 86%. This is not enough to claim a difference.", "chips": [{"t": "signal: small n", "kind": "s"}], "visual": {"kind": "chart", "type": "range", "title": "Early share by controller", "caption": "95% Wilson intervals.", "o": {"items": [{"l": "US", "k": 8, "n": 14, "hot": true}, {"l": "Abroad", "k": 66, "n": 84}], "min": 0, "max": 145, "L": 90}}}, {"facet": "Counterfactual", "head": "At the US rate, foreign-controlled would have 12 more late-stage properties.", "text": "If 21% of the 84 foreign-controlled properties were at feasibility or later, there would be 18 instead of 6. Conditional arithmetic; nothing here says headquarters drives progress.", "chips": [{"t": "conditional", "kind": "s"}, {"t": "no causal basis", "kind": "s"}], "visual": {"kind": "chart", "type": "vbars", "title": "Foreign-controlled at feasibility or later", "caption": "Hatched = hypothetical.", "o": {"items": [{"l": "Observed", "v": 6}, {"l": "At the US share", "v": 18, "hatch": true}], "max": 20, "ticks": [0, 10, 20]}}}, {"facet": "Challenge", "head": "Selection could explain the gap.", "text": "US companies in the list may hold older or already-developed sites, while many foreign juniors stake early claims. The file has no acquisition dates to test this.", "chips": [{"t": "Reflection · from the framework", "kind": "x"}], "visual": {"kind": "notes", "title": "THE CHALLENGE", "items": ["Objection: the gap may reflect which sites each group picked up.", "Rests on: the two groups holding comparable ground.", "Would overturn it: acquisition history showing the gap disappears for sites of similar age."]}}, {"facet": "What this changes", "head": "Do not build a claim on this one.", "text": "Treat it as a question to revisit with more data, not a finding.", "chips": [], "visual": {"kind": "take", "tiles": [{"v": "57%", "l": "US early share (n=14)"}, {"v": "79%", "l": "abroad early share (n=84)"}, {"v": "33–79%", "l": "US interval"}]}}]}, {"id": "Q3", "parent": null, "text": "Do the properties sit in vulnerable counties?", "scope": ["County vulnerability"], "grade": "A", "answer": "Yes by property count: 71 of 108 (66%) are in counties in the top quarter for social vulnerability.", "open": ["Distance from each site to communities is not in this file."], "beats": [{"facet": "Answer", "head": "Two in three are in top-quarter counties.", "text": "71 properties are in counties with a vulnerability percentile of 0.75 or higher. 26 are in the next band and 11 are low or moderate. The measure describes how hard a county may find it to cope with shocks.", "chips": [{"t": "n = 108", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "Properties by county vulnerability", "caption": "Counts.", "o": {"items": [{"l": "Top quarter", "v": 71, "hot": true}, {"l": "High", "v": 26}, {"l": "Low or moderate", "v": 11, "c": "sec"}], "max": 80, "ticks": [0, 20, 40, 60, 80], "L": 150}}}, {"facet": "Evidence", "head": "Counted by county, the tilt is smaller.", "text": "14 of 33 counties with a property (42%) are in the top quarter. Properties are more concentrated in vulnerable counties than the county list alone suggests.", "chips": [{"t": "33 counties", "kind": "n"}], "visual": {"kind": "chart", "type": "range", "title": "Top-quarter share: properties vs counties", "caption": "95% Wilson intervals.", "o": {"items": [{"l": "Properties", "k": 71, "n": 108}, {"l": "Counties", "k": 14, "n": 33}], "min": 0, "max": 145, "L": 110}}}, {"facet": "Context", "head": "Nevada supplies most of them.", "text": "51 of the 71 are in Nevada, 7 in California, 5 in Arizona, 2 in Utah and 6 across the other five states. External context, to verify: if the percentile ranks all US counties, a quarter of counties would be in the top quarter by definition.", "chips": [{"t": "external: verify", "kind": "x"}], "visual": {"kind": "chart", "type": "hbars", "title": "Top-quarter properties by state", "caption": "Counts out of 71.", "o": {"items": [{"l": "Nevada", "v": 51}, {"l": "California", "v": 7}, {"l": "Arizona", "v": 5}, {"l": "Utah", "v": 2}, {"l": "Other 5", "v": 6}], "max": 60, "ticks": [0, 20, 40, 60]}}}, {"facet": "Anomalies & outliers", "head": "Late-stage projects lean the same way.", "text": "7 of the 10 properties at feasibility or later are in top-quarter counties, so this applies to the projects nearest production as well as to early claims.", "chips": [{"t": "signal: late stage too", "kind": "s"}], "visual": {"kind": "chart", "type": "hbars", "title": "Feasibility or later, by county vulnerability", "caption": "10 properties.", "o": {"items": [{"l": "Top quarter", "v": 7, "hot": true}, {"l": "High", "v": 2}, {"l": "Low or moderate", "v": 1, "c": "sec"}], "max": 8, "ticks": [0, 2, 4, 6, 8], "L": 150}}}, {"facet": "Uncertainty & data issues", "head": "Complete, but undocumented.", "text": "Every property has a value, so the grade is A. But the data dictionary does not define the column. It is read here as a county social vulnerability percentile; confirm that before quoting it.", "chips": [{"t": "column undefined in dictionary", "kind": "d"}], "visual": {"kind": "chart", "type": "vbars", "title": "Properties by county percentile", "caption": "Four equal bands of the percentile.", "o": {"items": [{"l": "0–.25", "v": 3}, {"l": ".25–.50", "v": 8}, {"l": ".50–.75", "v": 26}, {"l": ".75–1", "v": 71, "hot": true}], "max": 80, "ticks": [0, 40, 80]}}}, {"facet": "Counterfactual", "head": "With county-style weighting, 25 fewer would be in the top quarter.", "text": "If properties were as evenly spread as counties (42% top quarter), about 46 of 108 would be in that band instead of 71. Conditional arithmetic only.", "chips": [{"t": "conditional", "kind": "s"}], "visual": {"kind": "chart", "type": "vbars", "title": "Top-quarter properties: observed vs conditional", "caption": "Hatched = hypothetical.", "o": {"items": [{"l": "Observed", "v": 71}, {"l": "At county share (42%)", "v": 45.8, "vl": "≈46", "hatch": true}], "max": 80, "ticks": [0, 40, 80]}}}, {"facet": "Challenge", "head": "A county score is not a neighbourhood.", "text": "Counties in the rural West are large. The people nearest a site may differ sharply from the county as a whole, and the file has no distance or population field.", "chips": [{"t": "Reflection · from the framework", "kind": "x"}], "visual": {"kind": "notes", "title": "THE CHALLENGE", "items": ["Objection: county scores may not describe communities near sites.", "Rests on: county as a stand-in for local community.", "Would overturn it: census-tract data near each site showing low vulnerability."]}}, {"facet": "What this changes", "head": "Use it to plan where to look.", "text": "It flags where community engagement may need more attention. It does not measure impact.", "chips": [], "visual": {"kind": "take", "tiles": [{"v": "66%", "l": "properties in top-quarter counties"}, {"v": "42%", "l": "of counties"}, {"v": "7 of 10", "l": "late-stage in top quarter"}]}}]}, {"id": "Q3.1", "parent": "Q3", "text": "Does that hold without Esmeralda County?", "scope": ["County vulnerability", "County"], "grade": "A", "answer": "It weakens: without Esmeralda the top-quarter share falls from 66% to 48%.", "open": ["A site-level vulnerability measure would settle this."], "beats": [{"facet": "Answer", "head": "The share drops to just under half.", "text": "Excluding Esmeralda's 37 properties leaves 71, of which 34 (48%) are in top-quarter counties.", "chips": [{"t": "n = 71", "kind": "n"}], "visual": {"kind": "chart", "type": "range", "title": "Top-quarter share with and without Esmeralda", "caption": "95% Wilson intervals.", "o": {"items": [{"l": "All 108", "k": 71, "n": 108}, {"l": "Without Esmeralda", "k": 34, "n": 71}], "min": 0, "max": 145, "L": 150}}}, {"facet": "Evidence", "head": "All 37 Esmeralda properties are in the top band.", "text": "The county's percentile is 0.91, so every property there counts toward the headline. That is 37 of the 71.", "chips": [{"t": "percentile 0.91", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "Top-quarter properties", "caption": "Esmeralda against everywhere else.", "o": {"items": [{"l": "Esmeralda", "v": 37, "hot": true}, {"l": "All other counties", "v": 34}], "max": 40, "ticks": [0, 20, 40], "L": 150}}}, {"facet": "Context", "head": "One county, one score.", "text": "Because the measure is by county, 37 properties share a single value. In effect it is one observation repeated, which makes the property-level share look more certain than it is.", "chips": [{"t": "clustered data", "kind": "s"}], "visual": {"kind": "chart", "type": "hbars", "title": "Properties sharing one county score", "caption": "Five largest counties.", "o": {"items": [{"l": "Esmeralda (.91)", "v": 37, "hot": true}, {"l": "Nye (.80)", "v": 13}, {"l": "Imperial (.99)", "v": 5}, {"l": "Lander (.58)", "v": 4}, {"l": "Churchill (.63)", "v": 3}], "max": 40, "ticks": [0, 20, 40], "L": 150}}}, {"facet": "Anomalies & outliers", "head": "The rest is more mixed.", "text": "Outside Esmeralda there are 34 top-quarter, 26 high and 11 low-or-moderate properties. The majority is still above the middle band.", "chips": [{"t": "71 remaining", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "Without Esmeralda", "caption": "Counts.", "o": {"items": [{"l": "Top quarter", "v": 34}, {"l": "High", "v": 26}, {"l": "Low or moderate", "v": 11, "c": "sec"}], "max": 40, "ticks": [0, 20, 40], "L": 150}}}, {"facet": "Uncertainty & data issues", "head": "Intervals are optimistic here.", "text": "The Wilson intervals assume independent properties. Properties in the same county are not independent, so the true uncertainty is wider than drawn.", "chips": [{"t": "clustering ignored by interval", "kind": "d"}], "visual": {"kind": "chart", "type": "range", "title": "Interval as computed", "caption": "Treat as a lower bound on uncertainty.", "o": {"items": [{"l": "Without Esmeralda", "k": 34, "n": 71}], "min": 0, "max": 145, "L": 150}}}, {"facet": "Counterfactual", "head": "If Esmeralda scored just below the line, the share would be 31%.", "text": "With Esmeralda's score under 0.75, 34 of 108 properties would be in the top quarter. Conditional arithmetic showing how much rests on one county's value.", "chips": [{"t": "conditional", "kind": "s"}], "visual": {"kind": "chart", "type": "vbars", "title": "Top-quarter share of all properties (%)", "caption": "Hatched = hypothetical.", "o": {"items": [{"l": "Observed", "v": 65.7, "vl": "66%"}, {"l": "If Esmeralda below .75", "v": 31.5, "vl": "31%", "hatch": true}], "max": 80, "ticks": [0, 40, 80]}}}, {"facet": "Challenge", "head": "Dropping a county may be the wrong test.", "text": "Esmeralda is where a third of the properties are, so removing it removes much of what the question is about.", "chips": [{"t": "Reflection · from the framework", "kind": "x"}], "visual": {"kind": "notes", "title": "THE CHALLENGE", "items": ["Objection: excluding the main cluster discards the core of the pipeline.", "Rests on: the headline needing to hold beyond one place.", "Would overturn it: a site-level measure showing Esmeralda's sites are, or are not, near vulnerable people."]}}, {"facet": "What this changes", "head": "Quote both numbers together.", "text": "66% is true of the list; 48% shows how much one county contributes.", "chips": [], "visual": {"kind": "take", "tiles": [{"v": "66%", "l": "all properties"}, {"v": "48%", "l": "without Esmeralda"}, {"v": "37", "l": "share one county score"}]}}]}, {"id": "Q4", "parent": null, "text": "What is the overall outlook?", "scope": ["Development stage", "Start year (9 advanced projects)"], "grade": "A", "answer": "A deep early pipeline and thin near-term supply: 1 listed mine, 9 advanced projects, and dates that are mostly moving later.", "open": ["Demand and price are not in this file, so adequacy cannot be judged.", "Drought and water exposure were set aside in this version."], "beats": [{"facet": "Answer", "head": "Plenty of prospects, little near-term supply.", "text": "Behind the one operating property stand 9 at feasibility or later, 16 in studies and 82 still exploring. The file dates all 9 advanced projects to 2026–2028; later company statements mostly point beyond that.", "chips": [{"t": "n = 108", "kind": "n"}, {"t": "external: verify", "kind": "x"}], "visual": {"kind": "chart", "type": "hbars", "title": "The pipeline in four layers", "caption": "Counts of properties.", "o": {"items": [{"l": "Operating", "v": 1, "hot": true}, {"l": "Feasibility to build", "v": 9}, {"l": "Reserves / prefeas", "v": 16, "c": "mid"}, {"l": "Early exploration", "v": 82, "c": "sec"}], "max": 90, "ticks": [0, 30, 60, 90], "L": 160}}}, {"facet": "Evidence", "head": "The near-term group is nine projects.", "text": "On the file's own dates, 4 of the 9 would start in 2026, 3 in 2027 and 2 in 2028. They are the whole of the visible near-term addition.", "chips": [{"t": "9 projects", "kind": "n"}], "visual": {"kind": "chart", "type": "vbars", "title": "File's announced start year, 9 advanced projects", "caption": "As recorded in the file.", "o": {"items": [{"l": "2026", "v": 4}, {"l": "2027", "v": 3}, {"l": "2028", "v": 2}], "max": 5, "ticks": [0, 1, 2, 3, 4, 5]}}}, {"facet": "Context", "head": "The group behind them is also modest.", "text": "16 properties are defining reserves or at prefeasibility, and 8 of those carry a start year. Of the 82 early properties, only 2 do. External context, to verify: several advanced projects still await final investment decisions.", "chips": [{"t": "external: verify", "kind": "x"}], "visual": {"kind": "chart", "type": "hbars", "title": "Properties with a start year, by group", "caption": "Count with a date; group size in the label.", "o": {"items": [{"l": "Advanced (of 10)", "v": 10}, {"l": "Studies (of 16)", "v": 8}, {"l": "Early (of 82)", "v": 2, "hot": true}], "max": 12, "ticks": [0, 4, 8, 12], "L": 150}}}, {"facet": "Anomalies & outliers", "head": "The one build confirmed is Thacker Pass.", "text": "External context, to verify: Lithium Americas reported about 1,900 people on site at 30 September 2026, with commercial production expected in 2028 and Phase 1 nominal capacity of 40,000 tonnes a year of lithium carbonate.", "chips": [{"t": "external: verify", "kind": "x"}, {"t": "signal: anchor project", "kind": "s"}], "visual": {"kind": "chart", "type": "hbars", "title": "Listed as under construction", "caption": "What late-2026 statements support.", "o": {"items": [{"l": "In the file", "v": 3}, {"l": "Confirmed building", "v": 1, "hot": true}], "max": 4, "ticks": [0, 1, 2, 3, 4], "L": 150}}}, {"facet": "Uncertainty & data issues", "head": "The outlook rests on dated information.", "text": "The snapshot has no date and no history, costs, prices or production volumes. Start years are recorded for 20 of 108 properties (19%), so this answer uses them only for the advanced group, where all are filled.", "chips": [{"t": "start year 19% filled overall", "kind": "d"}, {"t": "snapshot undated", "kind": "d"}], "visual": {"kind": "chart", "type": "hbars", "title": "Start year filled (%)", "caption": "Why the scope is narrow.", "o": {"items": [{"l": "All 108", "v": 18.5, "vl": "19%", "hot": true}, {"l": "9 advanced, not operating", "v": 100, "vl": "100%"}], "max": 110, "ticks": [0, 50, 100], "L": 170}}}, {"facet": "Counterfactual", "head": "If all nine advanced projects delivered, operating properties would go from 1 to 10.", "text": "If only the confirmed build delivers, the count would be 2. Conditional arithmetic, not a forecast, and a count of properties, not tonnes.", "chips": [{"t": "conditional", "kind": "s"}], "visual": {"kind": "chart", "type": "vbars", "title": "Operating properties under two conditions", "caption": "Hatched = hypothetical.", "o": {"items": [{"l": "Today", "v": 1}, {"l": "If Thacker Pass delivers", "v": 2, "hatch": true}, {"l": "If all 9 deliver", "v": 10, "hatch": true}], "max": 12, "ticks": [0, 4, 8, 12]}}}, {"facet": "Challenge", "head": "Counting properties can understate supply.", "text": "One very large project could matter more than many small ones. A cautious outlook on counts may be too cautious on tonnes, which the file records for few properties.", "chips": [{"t": "Reflection · from the framework", "kind": "x"}], "visual": {"kind": "notes", "title": "THE CHALLENGE", "items": ["Objection: a single large project could change supply more than the counts suggest.", "Rests on: property counts as a proxy for supply.", "Would overturn it: capacity data showing the advanced projects meet expected demand."]}}, {"facet": "What this changes", "head": "Expect a slow build with a few swing projects.", "text": "Watch Thacker Pass first, then final investment decisions at the others. The file cannot say whether the supply is enough: it has no demand figure.", "chips": [], "visual": {"kind": "take", "tiles": [{"v": "1", "l": "listed as operating"}, {"v": "9", "l": "advanced, not yet producing"}, {"v": "2028", "l": "Thacker Pass commercial production, to verify"}]}}]}, {"id": "Q4.1", "parent": "Q4", "text": "Are the announced start dates holding?", "scope": ["Development stage", "Start year (9 advanced projects)"], "grade": "A", "answer": "Mostly not: of 9 projects, 5 now give a later year, 3 imply later without a year, and 1 had no current date found.", "open": ["Big Sandy's current timeline was not found."], "beats": [{"facet": "Answer", "head": "8 of 9 point later than the file.", "text": "External checks, to verify: five companies now give a later year, three give no year but their timelines rule out or push past the file's date, and for Big Sandy no current date was found.", "chips": [{"t": "n = 9", "kind": "n"}, {"t": "external: verify", "kind": "x"}], "visual": {"kind": "chart", "type": "hbars", "title": "File date vs late-2026 information", "caption": "9 advanced projects.", "o": {"items": [{"l": "Later year stated", "v": 5, "hot": true}, {"l": "Later implied", "v": 3}, {"l": "No current date found", "v": 1, "c": "sec"}], "max": 6, "ticks": [0, 2, 4, 6], "L": 170}}}, {"facet": "Evidence", "head": "The stated slips run 1 to 4 years.", "text": "Fort Cady and Hell's Kitchen moved from 2026 to 2030, Smackover from 2026 to 2029, Paradox from 2027 to 2029, and Thacker Pass from 2027 to 2028. The median move is 3 years.", "chips": [{"t": "external: verify", "kind": "x"}, {"t": "median 3 years", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "Year now given by the company", "caption": "Label shows file year → current year. Bar length = years after 2025.", "o": {"items": [{"l": "Fort Cady", "v": 5, "vl": "2026 → 2030", "hot": true}, {"l": "Hell's Kitchen", "v": 5, "vl": "2026 → 2030", "hot": true}, {"l": "Smackover", "v": 4, "vl": "2026 → 2029"}, {"l": "Paradox", "v": 4, "vl": "2027 → 2029"}, {"l": "Thacker Pass", "v": 3, "vl": "2027 → 2028"}], "max": 6.2, "ticks": [0], "L": 130}}}, {"facet": "Context", "head": "Three give no new year.", "text": "Angel Island targets its federal decision for February 2028. Carolina Lithium (Piedmont) expects a scoping study in the second half of 2027. Rhyolite Ridge has no final investment decision and estimates about 36 months of construction.", "chips": [{"t": "external: verify", "kind": "x"}], "visual": {"kind": "chart", "type": "hbars", "title": "File's date for the three without a new year", "caption": "Each now looks out of reach. Bar length = years after 2025.", "o": {"items": [{"l": "Angel Island", "v": 1, "vl": "2026"}, {"l": "Piedmont", "v": 2, "vl": "2027"}, {"l": "Rhyolite Ridge", "v": 3, "vl": "2028"}], "max": 6.2, "ticks": [0], "L": 130}}}, {"facet": "Anomalies & outliers", "head": "None of the four 2026 dates looks met.", "text": "Fort Cady, Hell's Kitchen, Smackover and Angel Island were all dated 2026. With three weeks of the year left, current information puts each later.", "chips": [{"t": "external: verify", "kind": "x"}, {"t": "signal: all four", "kind": "s"}], "visual": {"kind": "chart", "type": "vbars", "title": "Projects dated 2026 in the file", "caption": "What current information shows.", "o": {"items": [{"l": "Dated 2026", "v": 4}, {"l": "Now pointing later", "v": 4, "hot": true}], "max": 5, "ticks": [0, 1, 2, 3, 4, 5]}}}, {"facet": "Uncertainty & data issues", "head": "The checks vary in strength.", "text": "Sources are company filings, releases and presentations, plus trade articles for Smackover and Paradox and an encyclopedia entry for Big Sandy. Paradox is matched to Anson's Green River project by name and company; confirm that link.", "chips": [{"t": "external: verify", "kind": "x"}, {"t": "1 match to confirm", "kind": "d"}], "visual": {"kind": "chart", "type": "hbars", "title": "Evidence behind the 9 checks", "caption": "By kind of source.", "o": {"items": [{"l": "Company material", "v": 6}, {"l": "Trade press", "v": 2, "c": "mid"}, {"l": "Encyclopedia only", "v": 1, "hot": true}], "max": 7, "ticks": [0, 2, 4, 6], "L": 150}}}, {"facet": "Counterfactual", "head": "Had the file's dates held, 9 would be producing by end-2028; now 1 is guided by then.", "text": "Only Thacker Pass currently gives a commercial production year of 2028 or earlier among the nine. Conditional arithmetic comparing two sets of announced dates.", "chips": [{"t": "conditional", "kind": "s"}], "visual": {"kind": "chart", "type": "vbars", "title": "Projects producing by end-2028", "caption": "Hatched = if the file's dates had held.", "o": {"items": [{"l": "File's dates", "v": 9, "hatch": true}, {"l": "Current statements", "v": 1}], "max": 10, "ticks": [0, 5, 10]}}}, {"facet": "Challenge", "head": "The checks may have missed newer or better sources.", "text": "Searches were done on 8 December 2026 and covered one or two sources per project. A company may have given a date not found here.", "chips": [{"t": "Reflection · from the framework", "kind": "x"}], "visual": {"kind": "notes", "title": "THE CHALLENGE", "items": ["Objection: a limited search could miss a current date.", "Rests on: the sources found being the latest statements.", "Would overturn it: a newer filing restoring any file date."]}}, {"facet": "What this changes", "head": "Treat announced years as optimistic.", "text": "Plan around investment decisions and construction evidence rather than the year printed in a project list.", "chips": [], "visual": {"kind": "take", "tiles": [{"v": "8 of 9", "l": "pointing later"}, {"v": "3 yrs", "l": "median stated slip"}, {"v": "1", "l": "guided by 2028"}]}}]}]}</script>
+<script>
+(function(){
+'use strict';
+var SPEC=JSON.parse(document.getElementById('spec').textContent);
+var HERO='',LOGO='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 54 34" aria-hidden="true"><g fill="none" stroke-width="2.8"><circle cx="19" cy="17" r="14" stroke="#416f99"/><circle cx="35" cy="17" r="14" stroke="#a34828"/></g><circle cx="27" cy="17" r="2.7" fill="#222a2e"/></svg>',FW='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1110"  role="img" aria-labelledby="title desc">   <title id="title">CoInquiry — A Framework for Collaborative Human-Agent Inquiry</title>   <desc id="desc">CoInquiry — A Framework for Collaborative Human-Agent Inquiry. Purpose, the question, connects seven practices: analysis to investigate, veracity to validate, clarity to encode visually, context to interpret, narrative to communicate, counterfactuals to explore alternatives, and reflection to challenge.</desc>   <rect width="1200" height="1110" rx="32" fill="#faf9f4"/>   <g fill="none" stroke="#416f99" stroke-width="0.8" opacity="0.04"><ellipse cx="1080" cy="95" rx="25" ry="15" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="50" ry="31" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="75" ry="47" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="100" ry="63" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="125" ry="79" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="150" ry="95" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="175" ry="111" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="200" ry="127" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="225" ry="143" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="250" ry="159" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="275" ry="175" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="300" ry="191" transform="rotate(-30 1080 95)"/></g>   <rect x="22" y="22" width="1156" height="1066" rx="23" fill="none" stroke="#cbd6c9"/>   <g font-family="IBM Plex Sans, Arial, DejaVu Sans, sans-serif">     <g transform="translate(390 72)" fill="none" stroke-width="3.8"><circle cx="-13" r="25" stroke="#416f99"/><circle cx="13" r="25" stroke="#a34828"/><circle r="4" fill="#222a2e" stroke="none"/></g>     <text x="440" y="90" font-size="57" font-weight="700" letter-spacing="-1.8" fill="#222a2e">Co<tspan fill="#416f99">Inquiry</tspan></text>     <text x="600" y="133" text-anchor="middle" fill="#222a2e" font-size="25">A Framework for Collaborative Human-Agent Inquiry</text>     <path d="M90 155H1110" stroke="#ccd2d0"/>     <rect x="252" y="177" width="332" height="158" rx="12" fill="#edf2f6" stroke="#9cb3c6" stroke-width="1.4"/>     <rect x="616" y="177" width="332" height="158" rx="12" fill="#f8efea" stroke="#caa897" stroke-width="1.4"/>     <g text-anchor="middle" fill="#222a2e">       <text x="418" y="211" font-size="24" font-weight="700">Researcher</text>       <text x="782" y="211" font-size="24" font-weight="700">Agent</text>       <text x="418" y="240" font-size="18"><tspan x="418">Intent and judgment</tspan><tspan x="418" dy="23">Domain knowledge</tspan><tspan x="418" dy="23">Values and decisions</tspan><tspan x="418" dy="23">Critical feedback</tspan></text>       <text x="782" y="240" font-size="18"><tspan x="782">Research and discovery</tspan><tspan x="782" dy="23">Computational analysis</tspan><tspan x="782" dy="23">Synthesis and modeling</tspan><tspan x="782" dy="23">Visualization</tspan></text>     </g>     <path d="M418 335V362H782V335 M600 362V395" stroke="#849497" stroke-width="1.6" fill="none"/>     <path d="M595 389L600 395L605 389" stroke="#849497" stroke-width="1.6" fill="none"/>   </g>   <g transform="translate(0 200)">   <circle cx="600" cy="495" r="263" fill="none" stroke="#97b1a1" stroke-width="1.5" stroke-dasharray="2 8" opacity=".75"/>   <g fill="none" stroke="#7d9e8d" stroke-width="1.65">     <path d="M600 495 L600 239"/>     <path d="M600 495 L937 355"/>     <path d="M600 495 L976 561"/>     <path d="M600 495 L789 756"/>     <path d="M600 495 L411 756"/>     <path d="M600 495 L224 561"/>     <path d="M600 495 L263 355"/>   </g>   <circle cx="600" cy="495" r="132" fill="#dbe9df" fill-opacity=".72" stroke="#9cbbad"/>   <circle cx="600" cy="495" r="117" fill="#164e46"/>   <g text-anchor="middle" font-family="IBM Plex Sans, Arial, DejaVu Sans, sans-serif">     <g transform="translate(600 440)" fill="none" stroke="#bfe1cd" stroke-width="1.6" stroke-linecap="round">       <circle r="13"/><circle r="4"/><path d="M0-18v6 M0 12v6 M-18 0h6 M12 0h6"/>     </g>     <text x="600" y="505" fill="#fffdf4" font-family="IBM Plex Sans, Arial, DejaVu Sans, sans-serif" font-size="49" font-weight="700" letter-spacing="-1">Purpose</text>     <text x="600" y="540" fill="#d3eadf" font-size="21">The question</text>   </g>   <g font-family="IBM Plex Sans, Arial, DejaVu Sans, sans-serif">     <g transform="translate(456 195)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fffefa" stroke="#b7c9be" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#e7f0e9"/>       <path transform="translate(43 44)" d="M-11 10V2 M-3 10V-5 M5 10V-1 M13 10V-12" fill="none" stroke="#2b6255" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Analysis</text>       <text x="81" y="63" fill="#526763" font-size="16">Investigate</text>     </g>     <g transform="translate(793 311)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fffefa" stroke="#b7c9be" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#e7f0e9"/>       <path transform="translate(43 44)" d="M0-13 11-9V0C11 6 6 10 0 13C-6 10-11 6-11 0V-9Z M-5 0l3 3 7-7" fill="none" stroke="#2b6255" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Veracity</text>       <text x="81" y="63" fill="#526763" font-size="16">Validate</text>     </g>     <g transform="translate(832 517)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fffefa" stroke="#b7c9be" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#e7f0e9"/>       <path transform="translate(43 44)" d="M-13-5v-7h7 M6-12h7v7 M13 5v7H6 M-6 12h-7V5 M-6 0h12 M0-6v12" fill="none" stroke="#2b6255" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Clarity</text>       <text x="81" y="63" fill="#526763" font-size="16">Encode visually</text>     </g>     <g transform="translate(645 712)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fffefa" stroke="#b7c9be" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#e7f0e9"/>       <path transform="translate(43 44)" d="M-13-8l8-4 10 4 8-4v21l-8 4-10-4-8 4Z M-5-12V9 M5-8v21" fill="none" stroke="#2b6255" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Context</text>       <text x="81" y="63" fill="#526763" font-size="16">Interpret</text>     </g>     <g transform="translate(267 712)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fffefa" stroke="#b7c9be" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#e7f0e9"/>       <path transform="translate(43 44)" d="M-12-10h24v17H0l-8 6V7h-4Z M-6-4H6 M-6 1h9" fill="none" stroke="#2b6255" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Narrative</text>       <text x="81" y="63" fill="#526763" font-size="16">Communicate</text>     </g>     <g transform="translate(80 517)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fff9f0" stroke="#cea67b" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#f5e1c8"/>       <path transform="translate(43 44)" d="M-12 9h5c7 0 6-17 14-17h5 M7-13l5 5-5 5 M-12 9H7 M7 4l5 5-5 5" fill="none" stroke="#925326" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Counterfactuals</text>       <text x="81" y="63" fill="#526763" font-size="16">Explore alternatives</text>     </g>     <g transform="translate(119 311)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fffefa" stroke="#b7c9be" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#e7f0e9"/>       <path transform="translate(43 44)" d="M-10-4a11 11 0 1 1 0 10 M-11-11v8h8 M0-5v6l4 3" fill="none" stroke="#2b6255" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Reflection</text>       <text x="81" y="63" fill="#526763" font-size="16">Challenge</text>     </g>   </g>   </g>   </svg>';
+var $=function(s,r){return (r||document).querySelector(s)},$$=function(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))};
+var esc=function(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})};
+var M=SPEC.meta,S=SPEC.summary,Q=SPEC.questions;
+var FACETS=['Answer','Evidence','Context','Anomalies & outliers','Uncertainty & data issues','Counterfactual','Challenge','What this changes','Follow-ups'];
+/* ---------- labels ---------- */
+var mains=Q.filter(function(q){return !q.parent}),order=[],labels={};
+mains.forEach(function(m,i){labels[m.id]='Q'+(i+1);order.push(m);Q.filter(function(c){return c.parent===m.id}).forEach(function(c,j){labels[c.id]='Q'+(i+1)+'.'+(j+1);order.push(c)})});
+var byId={};Q.forEach(function(q){byId[q.id]=q});
+/* ---------- charts ---------- */
+var INK='#222a2e',MUT='#59656a',ACC='#416f99',ATT='#a34828',SEC='#a6b4bd',LINE='#ccd2d0',GRID='#e0e3df',MID='#7e8e98',W=620,H=240;
+var col=function(c,hot){return hot?ATT:c==='sec'?SEC:c==='ink'?INK:c==='mid'?MID:ACC};
+var box=function(l,t,w,h,st,an,i){return '<i class="m '+(an||'')+'" style="left:'+l+'px;top:'+t+'px;width:'+Math.max(w,0)+'px;height:'+Math.max(h,0)+'px;--i:'+(i||0)+';'+(st||'')+'"></i>'};
+var tx=function(t,l,tp,st,af,i,cls){return '<div class="lab '+(af?'af ':'')+(cls||'')+'" style="left:'+l+'px;top:'+tp+'px;--i:'+(i||0)+';'+(st||'')+'">'+esc(t)+'</div>'};
+var an=function(a){return tx(a.t,a.x,a.y,'font-size:11px',1,8,'anno')};
+var wil=function(k,n){var z=1.96,p=k/n,d=1+z*z/n,m=(p+z*z/(2*n))/d,h=z*Math.sqrt(p*(1-p)/n+z*z/(4*n*n))/d;return [+(100*(m-h)).toFixed(1),+(100*(m+h)).toFixed(1)]};
+var B={
+hbars:function(o){var L=o.L||130,R=70,Tp=10,Bt=26,n=o.items.length,band=(H-Tp-Bt)/n,bh=Math.min(24,band*.62),h='';var X=function(v){return L+(v-(o.min||0))/(o.max-(o.min||0))*(W-L-R)};
+ (o.ticks||[]).forEach(function(t){h+=box(X(t),Tp-4,1,H-Tp-Bt+4,'border-left:1px solid '+(t===0?INK:GRID));h+=tx(t,X(t)-8,H-Bt+6)});
+ if(o.ref){h+=box(X(o.ref.v),Tp-4,0,H-Tp-Bt+4,'border-left:2px dashed '+INK,'af',6);h+=tx(o.ref.t,X(o.ref.v)+5,Tp-8,'color:'+INK+';font-weight:500',1,6)}
+ o.items.forEach(function(it,i){var cy=Tp+band*i+band/2;h+=box(X(0),cy-bh/2,X(it.v)-X(0),bh,it.hatch?'border-radius:0 3px 3px 0':'background:'+col(it.c,it.hot)+';border-radius:0 3px 3px 0',(it.hatch?'hatch ':'')+'ax',i);
+  h+=tx(it.l,4,cy-7,'width:'+(L-14)+'px;'+(it.hot?'color:'+ATT+';font-weight:600':''),0,0,'cat');h+=tx(it.vl!==undefined?it.vl:it.v,X(it.v)+7,cy-7,'color:'+(it.hot?ATT:INK)+';font-weight:600',1,i)});
+ (o.annos||[]).forEach(function(a){h+=an(a)});return h},
+pairs:function(o){var L=o.L||120,R=80,Tp=26,Bt=26,n=o.rows.length,band=(H-Tp-Bt)/n,bh=Math.min(16,band*.34),h='',u=o.unit||'';var X=function(v){return L+v/o.max*(W-L-R)};
+ (o.ticks||[]).forEach(function(t){h+=box(X(t),Tp-4,1,H-Tp-Bt+4,'border-left:1px solid '+(t===0?INK:GRID));h+=tx(t+u,X(t)-8,H-Bt+6)});
+ h+=tx('■ '+o.la,L,0,'color:'+ACC+';font-weight:600')+tx('■ '+o.lb,L+160,0,'color:'+MID+';font-weight:600');
+ o.rows.forEach(function(r,i){var cy=Tp+band*i+band/2;h+=box(X(0),cy-bh-1,X(r.a)-X(0),bh,'background:'+(r.hotA?ATT:ACC)+';border-radius:0 3px 3px 0','ax',i)+box(X(0),cy+1,X(r.b)-X(0),bh,'background:'+(r.hotB?ATT:SEC)+';border-radius:0 3px 3px 0','ax',i+1);
+  h+=tx(r.l,4,cy-7,'width:'+(L-14)+'px',0,0,'cat');h+=tx(r.a+u,X(r.a)+6,cy-bh-3,'color:'+(r.hotA?ATT:INK)+';font-weight:600;font-size:10px',1,i)+tx(r.b+u,X(r.b)+6,cy,'color:'+(r.hotB?ATT:MUT)+';font-weight:600;font-size:10px',1,i+1)});
+ (o.annos||[]).forEach(function(a){h+=an(a)});return h},
+vbars:function(o){var L=50,R=20,Tp=26,Bt=38,n=o.items.length,slot=(W-L-R)/n,bw=Math.min(92,slot*.58),h='',u=o.unit||'';var Y=function(v){return Tp+(o.max-v)/(o.max-(o.min||0))*(H-Tp-Bt)},z=Y(0);
+ (o.ticks||[]).forEach(function(t){h+=box(L-6,Y(t),W-L-R+6,1,'border-top:1px solid '+(t===0?INK:GRID));h+=tx(t+u,2,Y(t)-7)});
+ o.items.forEach(function(it,i){var cx=L+slot*i+slot/2,top=Y(it.v);h+=box(cx-bw/2,top,bw,z-top,it.hatch?'border-radius:3px 3px 0 0':'background:'+col(it.c,it.hot)+';border-radius:3px 3px 0 0',(it.hatch?'hatch ':'')+'ay',i);
+  h+=tx(it.vl!==undefined?it.vl:it.v+u,cx-40,top-19,'width:80px;text-align:center;font-size:12px;font-weight:600;color:'+(it.hot||it.hatch?ATT:INK),1,i);
+  h+=tx(it.l,cx-slot/2+4,H-Bt+7,'width:'+(slot-8)+'px;text-align:center;white-space:normal;line-height:1.25;font-family:var(--sans);font-size:11px;color:'+INK,0,0)});
+ (o.annos||[]).forEach(function(a){h+=an(a)});return h},
+range:function(o){var L=o.L||130,R=40,Tp=12,Bt=26,n=o.items.length,band=(H-Tp-Bt)/n,h='';var X=function(v){return L+(v-o.min)/(o.max-o.min)*(W-L-R)};
+ [0,25,50,75,100].filter(function(t){return t>=o.min&&t<=o.max}).forEach(function(t){h+=box(X(t),Tp-4,1,H-Tp-Bt+4,'border-left:1px solid '+GRID);h+=tx(t+'%',X(t)-10,H-Bt+6)});
+ o.items.forEach(function(it,i){var cy=Tp+band*i+band/2,ci=it.ci||wil(it.k,it.n),p=it.p!==undefined?it.p:+(100*it.k/it.n).toFixed(1);
+  h+=box(X(ci[0]),cy-1.5,X(ci[1])-X(ci[0]),3,'background:'+(it.hot?ATT:MID)+';border-radius:2px','ac',i)+box(X(p)-6,cy-6,12,12,'border-radius:50%;background:'+(it.hot?ATT:ACC),'af',i);
+  h+=tx(it.l,4,cy-7,'width:'+(L-14)+'px;'+(it.hot?'color:'+ATT+';font-weight:600':''),0,0,'cat');
+  h+=tx(o.showCI===false?p+'%':p+'% ['+ci[0]+'–'+ci[1]+'] n='+(it.n||''),o.showCI===false?X(p)+10:X(ci[1])+8,cy-7,'font-size:10px;font-weight:600;color:'+(it.hot?ATT:INK),1,i)});
+ (o.annos||[]).forEach(function(a){h+=an(a)});return h},
+lines:function(o){var L=50,R=120,Tp=18,Bt=32,n=o.xl.length,h='';var X=function(i){return L+i*(W-L-R)/(n-1)},Y=function(v){return Tp+(o.max-v)/(o.max-o.min)*(H-Tp-Bt)};
+ o.ticks.forEach(function(t){h+=box(L-6,Y(t),W-L-R+6,1,'border-top:1px solid '+GRID);h+=tx(t+'%',2,Y(t)-7)});
+ o.xl.forEach(function(l,i){h+=tx(l,X(i)-20,H-Bt+8,'width:40px;text-align:center')});
+ o.series.forEach(function(s,si){var c=col(s.c,s.hot);
+  for(var i=0;i<n-1;i++){var x1=X(i),y1=Y(s.v[i]),x2=X(i+1),y2=Y(s.v[i+1]);h+='<i class="m as" style="left:'+x1+'px;top:'+(y1-1.5)+'px;width:'+Math.hypot(x2-x1,y2-y1)+'px;height:3px;--r:'+Math.atan2(y2-y1,x2-x1)+'rad;--i:'+(si*3+i)+';background:'+(s.dash?'repeating-linear-gradient(90deg,'+c+' 0 6px,transparent 6px 10px)':c)+'"></i>'}
+  s.v.forEach(function(v,i){h+=box(X(i)-4,Y(v)-4,8,8,'border-radius:50%;background:'+c,'af',si*3+i)});
+  h+=tx(s.name+' '+s.v[n-1]+'%',X(n-1)+10,Y(s.v[n-1])-7+(s.dy||0),'font-weight:600;color:'+c,1,si*3+3)});
+ (o.annos||[]).forEach(function(a){h+=an(a)});return h},
+box:function(o){var L=96,R=50,Tp=18,Bt=30,n=o.items.length,band=(H-Tp-Bt)/n,bh=Math.min(26,band*.5),h='';var sc=function(v){return o.sqrt?Math.sqrt(v):v},X=function(v){return L+(sc(v)-sc(o.min))/(sc(o.max)-sc(o.min))*(W-L-R)};
+ o.ticks.forEach(function(t){h+=box(X(t),Tp-4,1,H-Tp-Bt+4,'border-left:1px solid '+GRID);h+=tx((o.pre||'')+t,X(t)-10,H-Bt+6)});
+ o.items.forEach(function(it,i){var cy=Tp+band*i+band/2,q=it.q,mid=X(q[2]);
+  h+=box(X(q[0]),cy-1,X(q[4])-X(q[0]),2,'background:'+MID,'ac',i)+box(X(q[1]),cy-bh/2,X(q[3])-X(q[1]),bh,'background:#dfe6ec;border:1px solid '+ACC+';border-radius:3px','ac',i)+box(mid-1,cy-bh/2,3,bh,'background:'+INK,'af',i);
+  h+=tx(it.l,4,cy-7,'width:'+(L-14)+'px',0,0,'cat');h+=tx((o.pre||'')+q[2],mid-10,cy-bh/2-16,'font-weight:600;color:'+INK,1,i);
+  (it.marks||[]).forEach(function(k,j){h+=box(X(k.v)-6,cy-6,12,12,'border-radius:50%;background:'+ATT+';border:2px solid #fff','af',i+j+2);h+=tx(k.t,X(k.v)+(k.left?-8:8),cy+9,'font-weight:600;color:'+ATT+(k.left?';transform:translateX(-100%)':''),1,i+j+2)})});
+ (o.annos||[]).forEach(function(a){h+=an(a)});return h}};
+/* ---------- grade helpers ---------- */
+var comp={};S.quality.columns.forEach(function(c){comp[c.n]=c.p});
+var gradeOf=function(sc){var m=Math.min.apply(null,sc.map(function(c){return comp[c]===undefined?100:comp[c]}));var w=sc.filter(function(c){return comp[c]===m})[0];return {l:m>=95?'A':m>=85?'B':m>=70?'C':'D',m:m,w:w}};
+var FWMINI='<svg width="56" height="56" viewBox="0 0 64 64" aria-hidden="true" style="flex-shrink:0"><circle cx="32" cy="32" r="22" fill="none" stroke="#a6b4bd" stroke-width="1" stroke-dasharray="2 3"/><g stroke="#a6b4bd" stroke-width="1"><line x1="32" y1="32" x2="32.0" y2="10.0"/><line x1="32" y1="32" x2="49.2" y2="18.3"/><line x1="32" y1="32" x2="53.4" y2="36.9"/><line x1="32" y1="32" x2="41.5" y2="51.8"/><line x1="32" y1="32" x2="22.5" y2="51.8"/><line x1="32" y1="32" x2="10.6" y2="36.9"/><line x1="32" y1="32" x2="14.8" y2="18.3"/></g><circle cx="32.0" cy="10.0" r="4.2" fill="#faf9f4" stroke="#416f99" stroke-width="1.6"/><circle cx="49.2" cy="18.3" r="4.2" fill="#faf9f4" stroke="#416f99" stroke-width="1.6"/><circle cx="53.4" cy="36.9" r="4.2" fill="#faf9f4" stroke="#416f99" stroke-width="1.6"/><circle cx="41.5" cy="51.8" r="4.2" fill="#faf9f4" stroke="#416f99" stroke-width="1.6"/><circle cx="22.5" cy="51.8" r="4.2" fill="#faf9f4" stroke="#416f99" stroke-width="1.6"/><circle cx="10.6" cy="36.9" r="4.2" fill="#faf9f4" stroke="#a34828" stroke-width="1.6"/><circle cx="14.8" cy="18.3" r="4.2" fill="#faf9f4" stroke="#416f99" stroke-width="1.6"/><circle cx="32" cy="32" r="9" fill="#0f4c3a"/></svg>';
+/* ---------- markup ---------- */
+var chipHtml=function(cs){return (cs||[]).map(function(c){return '<span class="c '+(c.kind||'n')+'">'+esc(c.t)+'</span>'}).join('')};
+function cardHtml(v,kids){
+ if(v.kind==='chart')return '<div class="ct">'+esc(v.title)+'</div><div class="cw"><div class="cv">'+B[v.type](v.o)+'</div></div>'+(v.caption?'<div class="cap">'+esc(v.caption)+'</div>':'');
+ if(v.kind==='take')return '<div class="eyebrow">NUMBERS TO CARRY FORWARD</div><div class="take">'+v.tiles.map(function(t){return '<div><b>'+esc(t.v)+'</b><small>'+esc(t.l)+'</small></div>'}).join('')+'</div>';
+ if(v.kind==='follow')return '<div class="eyebrow">FOLLOW-ON QUESTIONS, ALREADY ANSWERED</div><div class="fl">'+kids.map(function(k){return '<button data-go="'+esc(k.id)+'"><b>'+labels[k.id]+'</b><span>'+esc(k.text)+'</span><em>Read ↓</em></button>'}).join('')+'</div>';
+ if(v.kind==='notes')return '<div class="eyebrow">'+esc(v.title)+'</div>'+v.items.map(function(t){return '<div class="note">'+esc(t)+'</div>'}).join('');
+ return ''}
+function textHtml(b){return '<div class="facet"><i></i>'+esc(b.facet)+'</div><h3>'+esc(b.head)+'</h3><p>'+esc(b.text)+'</p><div class="chips">'+chipHtml(b.chips)+'</div>'}
+function beatHtml(q,b,i,kids){return '<div class="beat" data-beat="'+esc(q.id+'-'+i)+'"><div class="tx">'+textHtml(b)+'</div><div class="cd">'+cardHtml(b.visual||{},kids)+'</div></div>'}
+function pinHtml(q,items,kids){
+ return '<div class="pin-only pgrid" data-pgrid><div class="prail"><div class="pstage">'+items.map(function(b,i){return '<div class="pcard'+(i===0?' act':'')+'">'+cardHtml(b.visual||{},kids)+'</div>'}).join('')+'</div></div><div class="ptexts">'+items.map(function(b,i){return '<div class="pb'+(i===0?' act':'')+'" data-pb>'+textHtml(b)+'</div>'}).join('')+'</div></div>'}
+function gradeHtml(q){var g=gradeOf(q.scope),att=g.l!=='A';
+ var rows=q.scope.map(function(c){var v=comp[c]===undefined?100:comp[c],weak=att&&c===g.w;return '<div class="gr'+(weak?' lo':'')+'"><span>'+esc(c)+'</span><u><i style="width:'+v+'%"></i></u><em>'+v+'%</em></div>'}).join('');
+ var wk=q.scope.length>1?g.w+' is the weakest at '+g.m+'%, so it sets the grade.':g.w+' is the only column used, at '+g.m+'% complete.';
+ var sc=['A ≥ 95%','B ≥ 85%','C ≥ 70%','D < 70%'].map(function(t){var on=t.charAt(0)===g.l;return '<span'+(on?' class="cur'+(att?' att':'')+'"':'')+'>'+t+'</span>'}).join('');
+ var nt=g.l>='C'?'Below B, so this answer needed approval before it was written. It was approved with the gap stated, not filled in.':g.l==='B'?'Some values are missing. No approval needed, but read the numbers with that gap in mind.':'No approval needed. Missing values here are too few to change the answer.';
+ return '<div class="t1"><span>WHY GRADE '+g.l+'</span><button class="xb" data-gpx aria-label="Close">×</button></div><div class="rule">A question is graded by the least complete column it uses.</div>'+rows+'<div class="wk">'+esc(wk)+'</div><div class="sc">'+sc+'</div><div class="nt">'+nt+'</div>'}
+function questionHtml(q){var sub=!!q.parent,g=gradeOf(q.scope),lbl=labels[q.id],kids=Q.filter(function(c){return c.parent===q.id});
+ var items=q.beats.slice(0,8).slice();
+ items.push(kids.length?{facet:FACETS[8],head:'This question leads to '+kids.length+(kids.length>1?' follow-ons.':' follow-on.'),text:'Each is already analysed, with the same nine parts, and sits just below.',visual:{kind:'follow'}}:{facet:'Open threads',head:'What this question leaves open.',text:'Limits of what the data can say here, and where a reader could push next.',visual:{kind:'notes',title:'OPEN THREADS',items:q.open||[]}});
+ var beats=items.map(function(b,i){return beatHtml(q,b,i,kids)});
+ var gtxt='Grade '+g.l+(g.l>='B'?' · '+g.w+' '+g.m+'% complete'+(g.l>='C'?' · approved':''):'');
+ return '<section class="q'+(sub?' sub fold':'')+'" id="q-'+esc(q.id)+'" data-q="'+esc(q.id)+'">'
+  +'<div class="head"><div style="display:flex;align-items:center;gap:12px"><span class="kick" style="font-size:12px;letter-spacing:.1em">'+(sub?'FOLLOW-ON '+lbl+' · TO '+labels[q.parent]:'QUESTION '+lbl)+'</span><button class="tg" data-tog="'+esc(q.id)+'" aria-expanded="'+(sub?'false':'true')+'"><span class="tgo">Collapse ↑</span><span class="tgc">Read the analysis ↓</span></button></div><h2>'+esc(q.text)+'</h2>'
+  +'<div class="ans"><small>SHORT ANSWER</small><div>'+esc(q.answer)+'</div></div><div class="tags"><span class="tag">'+esc(q.scope.join(' · '))+'</span><span class="tag g'+(g.l==='B'?' warn':g.l>='C'?' warn strong':'')+'">'+esc(gtxt)+'</span></div></div><div class="rest"><div class="flow-only">'+beats.join('')+'</div>'+pinHtml(q,items,kids)+'</div></section>'}
+function summaryHtml(){var f=S.frame,cols=f.cols||'48px 72px 56px minmax(0,1fr) 70px 54px 76px 70px';
+ var df='<div class="df" style="grid-template-columns:'+cols+'">'+f.columns.map(function(c){return '<span class="h">'+esc(c)+'</span>'}).join('')+f.rows.map(function(r){return r.map(function(v,k){return v===null?'<span class="miss">missing</span>':'<span class="'+(k===3?'n':'')+(k===1&&v===1?' one':'')+'">'+esc(v)+'</span>'}).join('')}).join('')+'</div>';
+ var mx=function(rows){return Math.max.apply(null,rows.map(function(r){return r.v}))};
+ var minis=S.minis.map(function(m){var M2=mx(m.rows);return '<div class="card mini"><div class="t">'+esc(m.title)+'</div><div class="s">'+esc(m.sub)+'</div>'+m.rows.map(function(r){return '<div class="hb'+(r.hot?' hot':'')+'"><div><span>'+esc(r.l)+'</span><em>'+esc(r.v)+'</em></div><u><i style="--w:'+(100*r.v/M2)+'%"></i></u></div>'}).join('')+'</div>'}).join('');
+ var hmax=Math.max.apply(null,S.hist.bins.map(function(b){return b.v}));
+ var hist='<div class="card mini"><div class="t">'+esc(S.hist.title)+'</div><div class="s">'+esc(S.hist.sub)+'</div><div class="hist">'+S.hist.bins.map(function(b){return '<div><em>'+b.v+'</em><i style="--h:'+Math.round(b.v/hmax*84)+'px"></i></div>'}).join('')+'</div><div class="hl">'+S.hist.bins.map(function(b){return '<span>'+esc(b.l)+'</span>'}).join('')+'</div>'+(S.hist.note?'<div style="font-size:11px;color:'+ATT+';font-weight:600;margin-top:8px">'+esc(S.hist.note)+'</div>':'')+'</div>';
+ var qc=S.quality.columns.map(function(c){return '<div class="qrow '+(c.p<85?'lo':c.p<95?'mid':'')+'"><code>'+esc(c.n)+'</code><u><i style="--w:'+c.p+'%"></i></u><span>'+c.p+'%</span></div>'}).join('');
+ var ck=S.quality.checks,gt='<div class="gt" style="grid-template-columns:76px repeat(4,minmax(0,1fr)) 36px"><span></span><span class="m2">Complete</span><span class="m2">Valid</span><span class="m2">Unique</span><span class="m2">Fresh</span><span class="m2">Grade</span>'+ck.map(function(r){return '<b>'+esc(r.label)+'</b><span>'+r.complete+'</span><span>'+r.valid+'</span><span>'+r.unique+'</span><span>'+esc(r.fresh)+'</span><b style="color:'+(r.grade>='C'?ATT:ACC)+'">'+esc(r.grade)+'</b>'}).join('')+'</div>';
+ var cl='<div class="cl">'+S.cleaning.rows.map(function(r){return '<b>'+esc(r.a)+'</b><span class="n">'+esc(r.n)+'</span><span class="'+(r.semantic?'sem':'')+'">'+esc(r.t)+'</span>'}).join('')+'</div>';
+ return '<div id="data" data-q="data"><div id="datab"><div class="dh"><span class="kick" style="font-size:12px;letter-spacing:.1em">THE DATASET</span><h2>'+esc(S.headline)+'</h2><p>'+esc(S.lead)+'</p></div>'
+  +'<div class="card" style="overflow:hidden"><div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap"><span class="mono" style="font-size:11px;letter-spacing:.1em;color:'+MUT+'">'+esc(f.note)+'</span><span class="mono" style="font-size:11px;color:'+MUT+'">'+esc(f.grain)+'</span></div><div style="margin-top:10px">'+df+'</div>'
+  +'<div class="split" style="--w:'+S.split.pct+'%"><i class="y">'+esc(S.split.yes)+'</i><i class="n">'+esc(S.split.no)+'</i></div></div>'
+  +'<div class="grid4">'+minis+hist+'</div>'
+  +'<div class="grid2"><div class="card p"><div style="display:flex;justify-content:space-between;align-items:center"><div style="font-size:16px;font-weight:700">Data quality</div><span class="pillw">whole file · Grade '+esc(S.quality.grade)+'</span></div><div class="fine" style="margin:4px 0 12px">'+esc(S.quality.blurb)+'</div>'+qc+gt+'</div>'
+  +'<div class="card p" style="display:flex;flex-direction:column;gap:10px"><div style="font-size:16px;font-weight:700">Cleaning log</div>'+cl+'<div class="fine">'+esc(S.cleaning.found_by)+'</div><div style="font-size:14px;font-weight:600;margin-top:4px">Known gaps</div><div class="fine" style="line-height:1.55">'+esc(S.gaps)+'</div>'+(S.demo_note?'<div class="demo" style="margin-top:auto">'+esc(S.demo_note)+'</div>':'')+'</div></div></div></div>'}
+/* ---------- page ---------- */
+var letters=order.map(function(q){return gradeOf(q.scope).l}).sort(),gr=letters[0]===letters[letters.length-1]?letters[0]:letters[0]+'–'+letters[letters.length-1];
+var chips='<span>Jump to</span><button class="chip" data-go="data"><b>Data</b> '+esc(S.headline)+'</button>'+order.map(function(q){return '<button class="chip'+(q.parent?' sub':'')+'" data-go="'+esc(q.id)+'"><b>'+labels[q.id]+'</b> '+esc(q.text)+'</button>'}).join('')+'<button class="chip alltg" data-all>Collapse all ↑</button>';
+var stats=(SPEC.stats||[]).map(function(s){return '<div class="tile"><b>'+esc(s.v)+'</b><small>'+esc(s.l)+'</small></div>'}).join('')+'<div class="tile"><b>'+order.length+'</b><small>questions · '+mains.length+' main</small></div><button class="tile dash" data-go="data"><b>'+esc(S.quality.grade)+' → '+gr+'</b><small>dataset grade → question grades · see data summary</small></button><button class="tile fwt" data-about aria-label="About the CoInquiry framework">'+FWMINI+'<span><span class="eb">BUILT ON</span><span class="tt">The CoInquiry framework</span><span class="go" style="font-size:12px">Purpose, researcher and agent · how it works →</span></span></button>';
+var ABOUT=SPEC.about||{subtitle:'A Framework for Collaborative Human-Agent Inquiry',description:'A purpose-centered, iterative methodology for collaborative investigation. Researcher and Agent contribute complementary capabilities to Analysis and the entire inquiry.',why:'Dashboards are exploratory visual analysis tools: they leave it to the reader to find the insights. Agentic data analysis has the opposite problem. It is too open-ended and unstructured to trust or compare. CoInquiry starts from targeted questions instead. Each question is analysed, validated and graded, then told in one standard visual storytelling structure, so the answer, its evidence, its limits and what to ask next are always in the same place.',principles:[['Purpose','The question'],['Analysis','Investigate'],['Veracity','Validate'],['Clarity','Encode visually'],['Context','Interpret'],['Narrative','Communicate'],['Counterfactuals','Explore alternatives'],['Reflection','Challenge']],attribution:'Framework by Sid Thakur, Ph.D.',links:[['linkedin.com/in/sidhartht ↗','https://www.linkedin.com/in/sidhartht/']]};
+var logoSm=LOGO.replace('<svg ','<svg width="51" height="32" style="display:block;flex-shrink:0" '),logoXs=LOGO.replace('<svg ','<svg width="38" height="24" style="display:block;flex-shrink:0" ');
+$('#app').innerHTML=
+ '<header id="top"><button class="brand" data-top aria-label="Back to top">'+logoSm+'<span><b>Co<i>Inquiry</i></b><small>TARGETED DATA INQUIRY</small></span></button><button class="info" id="infoBtn" aria-label="About CoInquiry" aria-expanded="false">i</button><div id="now">Now reading <b>the introduction</b></div><div class="seg"><button id="mScroll" aria-pressed="true" title="Sections reveal as you scroll, one beat at a time"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h8"/><path d="M2 8h8" opacity=".55"/><path d="M2 13h8" opacity=".25"/><path d="M13 3v9"/><path d="M11 10l2 2.4 2-2.4"/></svg><span class="lg">Scroll story</span><span class="sh">Scroll</span></button><button id="mPin" aria-pressed="false" title="Chart stays centred while the text beside it scrolls"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 4h4M1.5 8h4M1.5 12h4" opacity=".7"/><rect x="8" y="3" width="6.5" height="10" rx="1.4"/><path d="M10 11V9M12.2 11V6.5"/></svg><span class="lg">Pinned chart</span><span class="sh">Pinned</span></button><button id="mFull" aria-pressed="false" title="Everything laid out at once, no scroll effects"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="3" rx="1"/><rect x="2" y="7" width="12" height="3" rx="1"/><rect x="2" y="11.5" width="12" height="2.5" rx="1"/></svg><span class="lg">Full story</span><span class="sh">Full</span></button></div><button class="pill" id="trailBtn"><span style="display:flex;flex-direction:column;gap:3px"><i style="width:14px;height:2px;background:'+INK+'"></i><i style="width:10px;height:2px;background:'+INK+';margin-left:4px"></i><i style="width:10px;height:2px;background:'+INK+';margin-left:4px"></i></span><span class="lg">Trail</span></button><button class="pill cta" data-dl aria-label="Download page">↓<span class="lg">Download page</span></button></header>'
+ +'<div id="bar"><div class="in"><span class="k"></span><span class="t"></span><span class="r"></span><button class="gb" data-gb aria-expanded="false" aria-label="What contributed to this grade"><span></span><i>i</i></button></div><div class="pg"><i></i></div></div><div id="gp" role="dialog" aria-label="How this grade was worked out"></div>'
+ +'<nav id="mtrail" aria-label="Where you are"><div class="lbl">WHERE YOU ARE</div><button data-go="data" data-m="data"><b>Data</b><span>'+esc(S.headline)+'</span></button>'+order.map(function(q){var l=gradeOf(q.scope).l;return '<button class="'+(q.parent?'ch':'')+(l!=='A'?' flag':'')+'" data-go="'+esc(q.id)+'" data-m="'+esc(q.id)+'"><b>'+(q.parent?'↳ ':'')+labels[q.id]+(l!=='A'?' ● '+l:'')+'</b><span>'+esc(q.text)+'</span></button>'}).join('')+'</nav>'
+ +'<section id="hero"><div class="img"'+(HERO?' style="background-image:url('+HERO+')"':'')+'></div><div class="wrap"><div class="panel"><div class="kick">'+esc(M.kicker)+'</div><h1>'+esc(M.title)+'</h1><p class="lede">'+esc(M.lede)+' '+order.length+' questions, all analysed before this page was assembled.</p><div class="acts"><button class="btn" data-go="data">Start reading ↓</button><button class="btn alt" data-dl>↓ Download this page</button><span>One self-contained file. Opens anywhere, no agent needed.</span></div><div class="tiles">'+stats+'</div></div></div></section>'
+ +'<nav id="jump" aria-label="Jump to"><div class="wrap">'+chips+'</div></nav>'
+ +'<main><div class="wrap">'+summaryHtml()+order.map(questionHtml).join('')+'<div class="end"><div><div style="font-size:20px;font-weight:700">End of the story</div><div style="font-size:14px;color:'+MUT+';margin-top:4px">This page is fixed. Download it to keep it, share it, or open it offline.</div></div><button class="pill cta" data-dl style="min-height:46px;border-radius:23px;padding:0 22px;font-size:14px">↓ Download page</button></div></div></main>'
+ +'<footer><div class="wrap"><div class="b">'+logoXs+'<span style="font-size:14px;font-weight:700;color:'+INK+'">Co<i>Inquiry</i></span><span>Targeted inquiry, narrated from data</span></div><div style="font-size:13px;color:'+MUT+'">© '+esc(M.year)+' '+esc(M.author)+(M.footer_note?' · '+esc(M.footer_note):'')+'</div></div></footer>'
+ +'<aside id="trail" aria-label="Question trail"><div style="display:flex;justify-content:space-between;align-items:center"><div class="mono" style="font-size:11px;letter-spacing:.12em;color:'+MUT+'">QUESTION TRAIL</div><button class="xb" id="trailX" aria-label="Close trail">×</button></div><div class="fine" style="margin:8px 0 14px">Jump to any question. The dataset node goes to the data summary.</div><div class="list"><button class="node" data-go="data" data-n="data"><small><span>DATASET · ROOT</span><span>grade '+esc(S.quality.grade)+' → scoped</span></small><span>'+esc(M.dataset)+'</span></button>'+order.map(function(q){var g=gradeOf(q.scope).l;return '<button class="node'+(q.parent?' sub':'')+'" data-go="'+esc(q.id)+'" data-n="'+esc(q.id)+'"><small><span>'+labels[q.id]+'</span><span>'+(g>='C'?'grade '+g:'answered')+'</span></small><span>'+esc(q.text)+'</span></button>'}).join('')+'</div></aside>'
+ +'<div id="about" role="dialog" aria-label="About CoInquiry"><div class="abg"><div class="fw">'+FW+'</div><div><div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px"><div><div class="mono" style="font-size:11px;letter-spacing:.12em;color:'+MUT+'">ABOUT</div><div style="font-size:22px;font-weight:700;letter-spacing:-.02em;margin-top:2px">Co<span style="color:'+ACC+'">Inquiry</span></div><div style="font-size:13px;color:'+MUT+';margin-top:2px">'+esc(ABOUT.subtitle)+'</div></div><button class="xb" id="aboutX" aria-label="Close about" style="width:32px;height:32px;flex-shrink:0">×</button></div><p style="margin-top:12px;font-size:13px;line-height:1.55;color:#343d41">'+esc(ABOUT.description)+'</p>'+(ABOUT.why?'<p style="margin-top:10px;font-size:13px;line-height:1.55;color:#343d41"><b>Why it exists.</b> '+esc(ABOUT.why)+'</p>':'')+'<dl>'+ABOUT.principles.map(function(p){return '<dt>'+esc(p[0])+'</dt><dd>'+esc(p[1])+'</dd>'}).join('')+'</dl><p style="margin-top:12px;font-size:11px;color:'+MUT+';line-height:1.5">'+esc(ABOUT.attribution)+'</p>'+(ABOUT.links||[]).map(function(l){return '<p style="margin-top:4px"><a class="al" href="'+esc(l[1])+'" target="_blank" rel="noopener noreferrer">'+esc(l[0])+'</a></p>'}).join('')+'</div></div></div>';
+/* ---------- behaviour ---------- */
+var body=document.body,bar=$('#bar'),now=$('#now b'),pg=$('#bar .pg i'),gp=$('#gp'),gb=$('#bar .gb'),mt=$('#mtrail'),stuckNow='',ticking=false;
+var info={data:{k:'THE DATASET',t:S.headline,r:S.frame.note.replace(/^DATA FRAME · /,'').toLowerCase()}};
+order.forEach(function(q){info[q.id]={k:(q.parent?labels[q.id]+' · FOLLOW-ON':'QUESTION '+labels[q.id]),t:q.text,r:'Grade '+gradeOf(q.scope).l,g:gradeOf(q.scope).l}});
+function scale(){$$('.cw').forEach(function(w){var z=Math.min(1,(w.clientWidth||W)/W);w.firstChild.style.zoom=z===1?'':z})}
+function frame(){ticking=false;pinFrame();var top=56+70,stuck='',act='';
+ $$('main [data-q]').forEach(function(n){if(!n.offsetHeight)return;var r=n.getBoundingClientRect();if(r.top<=top&&r.bottom>66)stuck=n.getAttribute('data-q');if(r.top<window.innerHeight*.4+56)act=n.getAttribute('data-q')});
+ if(stuck&&info[stuck]){bar.classList.add('on');$('.k',bar).textContent=info[stuck].k;$('.t',bar).textContent=info[stuck].t;$('.r',bar).textContent=info[stuck].r;var gl=info[stuck].g;bar.classList.toggle('g',!!gl);if(gl){gb.firstChild.textContent='Grade '+gl+' ';gb.className='gb'+(gl==='B'?' b':gl>='C'?' cd':'')}if(stuck!==stuckNow){stuckNow=stuck;gpOpen(false);if(gl)gp.innerHTML=gradeHtml(byId[stuck])}}else{bar.classList.remove('on');if(stuckNow){stuckNow='';gpOpen(false)}}
+ mt.classList.toggle('on',!!(stuck&&info[stuck]));
+ now.textContent=act==='data'?'the data summary':act&&byId[act]?labels[act]+' · '+byId[act].text:'the introduction';
+ var max=document.documentElement.scrollHeight-window.innerHeight;pg.style.width=(max>0?Math.min(100,Math.max(0,scrollY/max*100)):0)+'%';
+ $$('#jump .chip').forEach(function(c){c.classList.toggle('cur',c.getAttribute('data-go')===act)});$$('.node').forEach(function(c){c.classList.toggle('cur',c.getAttribute('data-n')===act)});$$('#mtrail button').forEach(function(c){c.classList.toggle('cur',c.getAttribute('data-m')===act)})}
+function pinFrame(){if(!body.classList.contains('pin'))return;$$('.pgrid').forEach(function(g){var bs=$$('.pb',g),cs=$$('.pcard',g),ai=0;bs.forEach(function(b,i){if(b.getBoundingClientRect().top<innerHeight*.5)ai=i});bs.forEach(function(b,i){b.classList.toggle('act',i===ai)});cs.forEach(function(c,i){c.classList.toggle('act',i===ai)})})}
+function tick(){if(!ticking){ticking=true;requestAnimationFrame(frame)}}
+addEventListener('scroll',tick,{passive:true});addEventListener('resize',function(){scale();tick()});sync();scale();frame();
+var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('on');io.unobserve(e.target)}})},{rootMargin:'0px 0px -10% 0px'});
+$$('.beat,#datab').forEach(function(n){io.observe(n)});
+function sync(){Q.forEach(function(q){if(q.parent){document.getElementById('q-'+q.id).classList.toggle('hid',document.getElementById('q-'+q.parent).classList.contains('fold'))}});
+ var any=mains.some(function(m){return !document.getElementById('q-'+m.id).classList.contains('fold')});var a=$('[data-all]');if(a)a.textContent=any?'Collapse all ↑':'Expand all ↓';
+ $$('[data-tog]').forEach(function(b){b.setAttribute('aria-expanded',String(!document.getElementById('q-'+b.getAttribute('data-tog')).classList.contains('fold')))});setTimeout(scale,30);setTimeout(tick,260)}
+function toggleAll(){var any=mains.some(function(m){return !document.getElementById('q-'+m.id).classList.contains('fold')});Q.forEach(function(q){document.getElementById('q-'+q.id).classList.toggle('fold',any)});sync()}
+function gpOpen(o){gp.classList.toggle('open',o);gb.setAttribute('aria-expanded',String(o))}
+function go(id){var el=id==='data'?$('#data'):document.getElementById('q-'+id);if(!el)return;var q=byId[id];if(q&&q.parent){document.getElementById('q-'+q.parent).classList.remove('fold');el.classList.remove('fold');sync()}el.scrollIntoView({behavior:'smooth',block:'start'});setTimeout(tick,600)}
+function toast(t){var e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(toast.t);toast.t=setTimeout(function(){e.classList.remove('on')},3200)}
+function download(){try{var c=document.documentElement.cloneNode(true);c.querySelector('#app').innerHTML='';var t=c.querySelector('#toast');if(t)t.textContent='';c.querySelector('body').className='';var blob=new Blob(['<!doctype html>\n'+c.outerHTML],{type:'text/html'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=M.page_file||'coinquiry-story.html';document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(a.href)},2000)}catch(e){toast('Download failed. Use your browser’s Save Page As.')}}
+function setMode(m){body.classList.toggle('full',m==='full');body.classList.toggle('pin',m==='pin');setTimeout(scale,30);$('#mScroll').setAttribute('aria-pressed',String(m==='scroll'));$('#mPin').setAttribute('aria-pressed',String(m==='pin'));$('#mFull').setAttribute('aria-pressed',String(m==='full'));scrollTo({top:0});setTimeout(tick,50)}
+function panel(id,btn,open){var p=$(id);p.classList.toggle('open',open);if(btn)btn.setAttribute('aria-expanded',String(open))}
+document.addEventListener('click',function(e){var t=e.target.closest('button');if(!t)return;
+ if(t.hasAttribute('data-go')){go(t.getAttribute('data-go'));panel('#trail',null,false)}
+ else if(t.hasAttribute('data-tog')){document.getElementById('q-'+t.getAttribute('data-tog')).classList.toggle('fold');sync()}
+ else if(t.hasAttribute('data-all'))toggleAll();
+ else if(t.hasAttribute('data-gb'))gpOpen(!gp.classList.contains('open'));else if(t.hasAttribute('data-gpx'))gpOpen(false);
+ else if(t.hasAttribute('data-about'))panel('#about',$('#infoBtn'),true);
+ else if(t.hasAttribute('data-dl'))download();
+ else if(t.hasAttribute('data-top'))scrollTo({top:0,behavior:'smooth'});
+ else if(t.id==='mScroll')setMode('scroll');else if(t.id==='mPin')setMode('pin');else if(t.id==='mFull')setMode('full');
+ else if(t.id==='trailBtn')panel('#trail',null,!$('#trail').classList.contains('open'));else if(t.id==='trailX')panel('#trail',null,false);
+ else if(t.id==='infoBtn')panel('#about',t,!$('#about').classList.contains('open'));else if(t.id==='aboutX')panel('#about',$('#infoBtn'),false);
+ setTimeout(scale,30)});
+document.addEventListener('keydown',function(e){if(e.key==='Escape'){gpOpen(false);panel('#trail',null,false);panel('#about',$('#infoBtn'),false)}});
+document.addEventListener('mousedown',function(e){if(gp.classList.contains('open')&&!gp.contains(e.target)&&!e.target.closest('.gb'))gpOpen(false);var a=$('#about');if(a.classList.contains('open')&&!a.contains(e.target)&&e.target.id!=='infoBtn'&&!e.target.closest('[data-about]'))panel('#about',$('#infoBtn'),false)});
+})();
+</script>
+
+
+</body></html>
