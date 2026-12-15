@@ -1,0 +1,1037 @@
+<!doctype html>
+<html lang="en"><head>
+    <script>
+      (function() {
+        // Capture host references before any artifact code runs: Window.parent
+        // is [Replaceable] (a top-level `var parent` in artifact code would
+        // replace the accessor with a data property), and a top-level
+        // `const crypto` would shadow the global — either would otherwise
+        // silently break the bridge for artifacts that worked before.
+        const realParent = window.parent;
+        const downloadTarget = '/';
+        const cryptoObj = window.crypto;
+        const RealURL = URL;
+        const realDecodeURIComponent = decodeURIComponent;
+        const RealTextEncoder = TextEncoder;
+        const realAtob = atob;
+        const realHistory = window.history;
+        const RealHashChangeEvent = window.HashChangeEvent;
+        const realDispatchEvent = window.dispatchEvent.bind(window);
+        // html-to-image is only used by takeScreenshot: fetched on first use, not as a
+        // parser-blocking tag. Native fetch, captured before the proxy override below.
+        const realFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+        const HTML_TO_IMAGE_SRC = "https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js";
+        const HTML_TO_IMAGE_INTEGRITY = "sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==";
+        let htmlToImageLoad = null;
+        const loadHtmlToImage = () => {
+          if (!htmlToImageLoad) {
+            htmlToImageLoad = (realFetch
+              ? realFetch(HTML_TO_IMAGE_SRC, { integrity: HTML_TO_IMAGE_INTEGRITY, credentials: 'omit', referrerPolicy: 'no-referrer' })
+              : Promise.reject(new Error('fetch unavailable'))
+            )
+              .then((res) => {
+                if (!res.ok) throw new Error('html-to-image failed to load (' + res.status + ')');
+                return res.text();
+              })
+              .then((source) => {
+                // UMD bundle: hide the artifact's AMD/CommonJS globals so it takes the
+                // window-global branch; inline script text runs synchronously on insert.
+                const hidden = ['define', 'module', 'exports'].map((k) => {
+                  const entry = { k, own: Object.prototype.hasOwnProperty.call(window, k), v: window[k] };
+                  try { window[k] = undefined; } catch (e) {}
+                  return entry;
+                });
+                try {
+                  const el = document.createElement('script');
+                  el.text = source;
+                  (document.head || document.documentElement).appendChild(el);
+                } finally {
+                  hidden.forEach(({ k, own, v }) => {
+                    try { if (own) { window[k] = v; } else { delete window[k]; } } catch (e) {}
+                  });
+                }
+                if (!window.htmlToImage) throw new Error('html-to-image unavailable after load');
+                return window.htmlToImage;
+              });
+            // A failed load may be transient; let the next screenshot retry.
+            htmlToImageLoad.catch(() => { htmlToImageLoad = null; });
+          }
+          return htmlToImageLoad;
+        };
+        // crypto.randomUUID exists only in Secure Contexts; fall back to a
+        // unique non-crypto id elsewhere (http://LAN-IP dev flows) —
+        // uniqueness is what the bridge needs, unpredictability is
+        // defense-in-depth on top of the source guards.
+        const newRequestId =
+          cryptoObj && typeof cryptoObj.randomUUID === "function"
+            ? function () { return cryptoObj.randomUUID(); }
+            : function () { return Date.now() + "-" + Math.random(); };
+
+        // Bridge request ids are crypto-random (not sequential) so they
+        // cannot be predicted by other frames in the tab.
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        // storage.get and .list calls not yet answered, read by the parent at this frame's 'load' (an answer may restyle the page); counted
+        // here, not there, because WebKit can run this frame's 'load' in the parent before a message posted while parsing has arrived.
+        let storageReadsOut = 0;
+        try { Object.defineProperty(window, '__storageReadsOut', { configurable: true, get: () => storageReadsOut }); } catch (e) {}
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+              storageReadsOut += 1;
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+              storageReadsOut += 1;
+            });
+          }
+        };
+
+        // Same as installObjectUrlProxy in @ant/chat's sandboxObjectUrlProxy.ts, which gives the reasons; change both together.
+        const blobsByUrl = new Map();
+        const realCreateObjectURL = URL.createObjectURL;
+        const realRevokeObjectURL = URL.revokeObjectURL;
+        const hasNoOrigin = window.origin === "null";
+        URL.createObjectURL = (blob) => {
+          const type = String(blob?.type);
+          const url = !hasNoOrigin && /^image[/](png|jpe?g|gif|webp|avif|bmp|hei[cf])$/.test(type)
+            ? realCreateObjectURL(blob.slice(0, blob.size, type))
+            : `blob-request://blob-${Date.now()}-${Math.random()}`;
+          blobsByUrl.set(url, blob);
+          return url;
+        };
+        URL.revokeObjectURL = (url) => {
+          setTimeout(() => blobsByUrl.delete(url));
+          realRevokeObjectURL(url);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = newRequestId();
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Null-body statuses: Response(stream, {status: 204}) throws
+                // per the Fetch spec, which would escape this resolver and
+                // hang the artifact's await forever.
+                if (response.status === 204 || response.status === 205 || response.status === 304) {
+                  try {
+                    resolve(new Response(null, {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers
+                    }));
+                  } catch (err) {
+                    // Invalid statusText/header bytes can throw here too.
+                    reject(new TypeError(
+                      'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                    ));
+                  }
+                  return;
+                }
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream. Response()
+                // requires status in [200, 599]; an opaque/no-cors fetch
+                // forwards status 0, which would throw here and escape the
+                // resolver, hanging the artifact's await. Surface it as a
+                // network-error-shaped rejection instead.
+                try {
+                  resolve(new Response(stream, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: response.headers
+                  }));
+                } catch (err) {
+                  streamControllers.delete(channelId);
+                  reject(new TypeError(
+                    'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                  ));
+                }
+              },
+              reject,
+              channelId
+            });
+            
+            realParent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          // Only the embedding parent may drive the bridge — sibling and
+          // nested frames can also postMessage into this window.
+          if (event.source !== realParent) return;
+          if (event.data.type === 'takeScreenshot') {
+            // Echo the request's nonce so the requester can correlate the
+            // reply to ITS request — a reply without the expected nonce
+            // (e.g. from a stale pre-remount artifact) is ignored upstream.
+            const screenshotNonce = event.data.nonce;
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures and toPng errors so the parent always
+            // gets a response instead of hanging forever.
+            try {
+              const htmlToImage = await loadHtmlToImage();
+              // Draws only the top, 630/1200 of the width tall, as the link preview is 1200x630. `height` also shortens html-to-image's copy of the root and
+              // what its % min- and max-height resolve against, which moves centred content; `style` undoes that. Keep in step with app/page.tsx.
+              const previewHeight = Math.ceil((rootElement.offsetWidth * 630) / 1200);
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                ...(rootElement.offsetHeight > previewHeight && {
+                  height: previewHeight,
+                  style: { height: window.getComputedStyle(rootElement).height, minHeight: '0', maxHeight: 'none' },
+                }),
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              realParent.postMessage({
+                type: 'screenshotData',
+                nonce: screenshotNonce,
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            storageReadsOut -= 1;
+            if (event.data.error) {
+              callback.reject(Object.assign(new Error(event.data.error), { code: event.data.code }));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            storageReadsOut -= 1;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        // An SVG <a> exposes href as an SVGAnimatedString; its baseVal is the attribute
+        // as written, so resolve it against the base URL as the browser does for an HTML <a>.
+        const resolvedHref = (linkEl) => {
+          if (typeof linkEl.href === "string") return linkEl.href;
+          const written = linkEl.href?.baseVal;
+          // A same-document SVG link, such as one that begins an animation, stays with the browser.
+          if (!written || written.trim().startsWith("#")) return "";
+          try {
+            return new RealURL(written, linkEl.baseURI).href;
+          } catch (error) {
+            return written;
+          }
+        };
+
+        // This frame's URL is about:srcdoc, so the browser resolves "#id" against the renderer
+        // page and would load that page in the frame instead of scrolling.
+        const sameDocumentFragment = (linkEl) => {
+          const written = linkEl.getAttribute("href")?.trim();
+          if (!written?.startsWith("#") || document.querySelector("base[href]")) return null;
+          return written.slice(1);
+        };
+
+        // Same as focusFragmentTarget in app/page.tsx; change both together.
+        const focusFragmentTarget = (target, focusVisible) => {
+          if (!document.hasFocus() || target === document.body) return;
+          target.focus({ preventScroll: true, focusVisible });
+          if (document.activeElement === target || target.hasAttribute("tabindex")) return;
+          const takeBack = () => {
+            if (document.activeElement === target) return;
+            target.removeAttribute("tabindex");
+            target.removeEventListener("blur", takeBack);
+          };
+          target.setAttribute("tabindex", "-1");
+          target.addEventListener("blur", takeBack);
+          target.focus({ preventScroll: true, focusVisible });
+          takeBack();
+        };
+
+        // Not location.replace: a navigation also scrolls and moves focus. replaceState fires no hashchange, so the page is told here.
+        const moveAddress = (fragment) => {
+          const oldURL = window.location.href;
+          const newURL = new RealURL("#" + fragment, oldURL).href;
+          if (newURL === oldURL) return;
+          try {
+            realHistory.replaceState(realHistory.state, "", newURL);
+          } catch (error) {
+            // Safari and Firefox throw when it is called too often.
+            return;
+          }
+          setTimeout(() => realDispatchEvent(new RealHashChangeEvent("hashchange", { oldURL, newURL })));
+        };
+
+        const scrollToFragment = (fragment, linkEl) => {
+          let decoded = fragment;
+          try {
+            decoded = realDecodeURIComponent(fragment);
+          } catch (error) {}
+          let target = document.getElementById(fragment) ?? document.getElementById(decoded);
+          for (const named of target ? [] : document.getElementsByName(decoded)) {
+            if (named.localName === "a") {
+              target = named;
+              break;
+            }
+          }
+          if (target) {
+            target.scrollIntoView();
+            focusFragmentTarget(target, linkEl.matches(":focus-visible"));
+          } else if (decoded.toLowerCase() === "top") {
+            window.scrollTo(0, 0);
+          } else {
+            return false;
+          }
+          return true;
+        };
+
+        // Same decoder as dataUrlFile in app/page.tsx; change both together.
+        const hexPair = /^[0-9a-f]{2}$/i;
+        const dataUrlFile = (href) => {
+          const hash = href.indexOf("#");
+          const url = hash === -1 ? href : href.slice(0, hash);
+          const comma = url.indexOf(",");
+          if (comma === -1) return null;
+          const header = url.slice(0, comma);
+          const payload = url.slice(comma + 1);
+          const mimeMatch = header.match(/data:([^;]+)/);
+          const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+          const declaredBase64 = header
+            .split(";")
+            .slice(1)
+            .some((param) => param.trim().toLowerCase() === "base64");
+          const type = mimeMatch ? mimeMatch[1].trim().toLowerCase() : "";
+          const binaryType = type !== "" && !type.startsWith("text/");
+          if (declaredBase64 || (binaryType && !payload.includes("%"))) {
+            let binary = null;
+            try {
+              binary = realAtob(
+                payload.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
+              );
+            } catch (error) {
+              if (declaredBase64) return null;
+            }
+            if (binary !== null) {
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+              }
+              return { mimeType, data: bytes.buffer };
+            }
+          }
+          const input = new RealTextEncoder().encode(payload);
+          const bytes = new Uint8Array(input.length);
+          let length = 0;
+          for (let i = 0; i < input.length; i++) {
+            if (input[i] === 0x25 && i + 2 < input.length) {
+              const pair = String.fromCharCode(input[i + 1], input[i + 2]);
+              if (hexPair.test(pair)) {
+                bytes[length++] = parseInt(pair, 16);
+                i += 2;
+                continue;
+              }
+            }
+            bytes[length++] = input[i];
+          }
+          return { mimeType, data: bytes.slice(0, length).buffer };
+        };
+
+        const onLinkClick = (event) => {
+          // Not instanceof Element: an artifact's own top-level class Element shadows the global.
+          if (typeof event.target?.closest !== "function") return;
+    
+          const linkEl = event.target.closest("a, area[href]");
+          const href = linkEl && resolvedHref(linkEl);
+          if (!href) return;
+
+          const fragment = sameDocumentFragment(linkEl);
+          if (fragment !== null) {
+            const handledByArtifact = event.defaultPrevented;
+            event.preventDefault();
+            if (handledByArtifact || fragment === "") return;
+            // Not for a script's click while the person is in the chat: the page may take the keyboard when its address changes.
+            if (false && (event.isTrusted || document.hasFocus())) moveAddress(fragment);
+            if (scrollToFragment(fragment, linkEl)) return;
+            // A fragment that names nothing in the artifact may name something in the host,
+            // such as a project thread. The artifact's own listeners still see the click.
+            realParent.postMessage({ type: 'openExternal', href }, '*');
+            return;
+          }
+          const filename = linkEl.getAttribute("download") ?? "";
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          followLink(href, filename);
+        };
+
+        const followLink = (href, filename) => {
+          if (/^blob(-request)?:/.test(href)) {
+            const blob = blobsByUrl.get(href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              realParent.postMessage({
+                type: "downloadFile",
+                filename,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              }, downloadTarget);
+            });
+          } else if (href.startsWith("data:")) {
+            const file = dataUrlFile(href);
+            if (!file) return;
+            realParent.postMessage({
+              type: "downloadFile",
+              filename,
+              data: file.data,
+              mimeType: file.mimeType,
+            }, downloadTarget);
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            realParent.postMessage({
+              type: 'openExternal',
+              href,
+            }, '*');
+          }
+        };
+        window.addEventListener('click', onLinkClick);
+
+        // HACK: a click on an <a download> or blob: link that is not in the document, or a dispatched click that does not bubble, never reaches the window
+        // listener, so the link gets a listener of its own while its click() or dispatchEvent() runs, after the artifact's. Change with app/page.tsx.
+        const RealAnchor = window.HTMLAnchorElement;
+        const RealMouseEvent = window.MouseEvent;
+        const anchorProto = RealAnchor?.prototype;
+        const superProto = anchorProto && Object.getPrototypeOf(anchorProto);
+        if (typeof RealAnchor === 'function' && typeof RealMouseEvent === 'function' && typeof superProto?.click === 'function' && typeof superProto?.dispatchEvent === 'function') {
+          const onMissedClick = (event) => {
+            if (!event.defaultPrevented) onLinkClick(event);
+          };
+          // A click that the artifact stops on its way up, or one in a shadow root, is missed too, and the browser drops that download without a word.
+          // An input, label or summary inside the link takes the click. The wait lets the artifact cancel it first.
+          window.addEventListener('click', (event) => {
+            const pressed = event.composedPath().find((el) => ['a', 'input', 'label', 'summary'].includes(el.localName));
+            if (pressed instanceof RealAnchor && !pressed.isContentEditable && event instanceof RealMouseEvent && event.cancelable) setTimeout(() => {
+              if (!event.defaultPrevented && pressed.matches('[download][href^="blob:"]')) followLink(pressed.href, pressed.download);
+            });
+          }, true);
+          // Links whose click() or dispatchEvent() is running, so a call made during it leaves the outer call's listener in place.
+          const listening = new WeakSet();
+          const callHearingMissed = (anchor, bubbles, call) => {
+            if (!(anchor instanceof RealAnchor) || !anchor.matches('[download], [href^="blob:"]') || (anchor.isConnected && bubbles) || listening.has(anchor)) {
+              return call();
+            }
+            listening.add(anchor);
+            anchor.addEventListener('click', onMissedClick);
+            try {
+              return call();
+            } finally {
+              listening.delete(anchor);
+              anchor.removeEventListener('click', onMissedClick);
+            }
+          };
+          anchorProto.click = function () {
+            return callHearingMissed(this, true, () => superProto.click.call(this));
+          };
+          anchorProto.dispatchEvent = function (event) {
+            const call = () => superProto.dispatchEvent.call(this, event);
+            return event instanceof RealMouseEvent && event.type === 'click' ? callHearingMissed(this, event.bubbles, call) : call();
+          };
+        }
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          realParent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+        const { failedLoadText, forwardConsole } = (() => {
+          function failedLoadText(r){try{const t=r;if(t.isTrusted!==!0||t.type!=="error")return;const e=t.target,i=e.complete===!1||e.naturalWidth>0||e.error===null;if(e.nodeType!==1||i)return;const n=e.currentSrc!==e.src&&e.currentSrc||e.getAttribute("src")||e.getAttribute("href");return n?`Couldn\u2019t load ${n.length>200?n.slice(0,100)+"\u2026"+n.slice(-100):n}`:void 0}catch{return}}function forwardConsole(r,t){const e=String,i=o=>{try{return failedLoadText(o)??e(o??"")}catch{return"[object Object]"}},n=[["log",""],["error","Error: "],["warn","Warning: "]];for(const[o,s]of n){const u=r[o];r[o]=(...c)=>{u.apply(r,c),t(s+c.map(i).join(" "))}}}
+          return { failedLoadText, forwardConsole };
+        })();
+        // Only for a page that still shows nothing a second later: one that draws usually works on after a refused sound or a failed side call.
+        // A frame hidden behind the code view has no height, so a full-window canvas there would read as empty.
+        window.addEventListener('unhandledrejection', (event) => {
+          // Read now: within the second, the page can point the same element at another file.
+          const failedLoad = failedLoadText(event.reason);
+          setTimeout(() => {
+            if (event.defaultPrevented || document.readyState === 'loading' || !window.innerHeight) return;
+            for (const el of document.querySelectorAll('body *')) {
+              if (el.getBoundingClientRect().height > 0) return;
+            }
+            if (document.body?.innerText.trim()) return;
+            realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + (event.reason?.message || failedLoad || event.reason) }, '*');
+          }, 1000);
+        });
+
+        try {
+          (() => {
+            const u=URL;function guardAgainstLeaving(t,d,g){const{navigation:n}=t;if(t===t.top||!(n instanceof t.EventTarget&&"currentEntry"in n))return()=>{};const{document:o,navigator:s}=t,i="userAgentData"in s,v=i?/^about:/:/^(?!https?:|data:|blob:)/,c=a=>{const{canIntercept:f,destination:l,downloadRequest:h}=a;if(a.defaultPrevented||!a.cancelable||f||h!==null||v.test(l.url)||(a.preventDefault(),!o.hasFocus()||!i&&o.activeElement?.matches(":read-write")))return;const e=new u(l.url),r=new u(o.baseURI);e.protocol==="blob:"||e.origin!==r.origin?s.userActivation?.isActive!==!1&&d(e.href):i&&e.hash&&e.pathname+e.search===r.pathname+r.search&&g?.(e.hash.slice(1))};return n.addEventListener("navigate",c),()=>n.removeEventListener("navigate",c)}
+            guardAgainstLeaving(window, (href) => followLink(href, ""), (fragment) => {
+              if (false) moveAddress(fragment);
+              scrollToFragment(fragment, document.activeElement ?? document.documentElement);
+            });
+          })();
+        } catch (e) {}
+
+        // Before sendSubmitEvents, which wraps addEventListener.
+        try {
+          (() => {
+            function hearStoppedLinkClicks(o,l){const i=Reflect.get(o.EventTarget.prototype,"addEventListener"),r=o.setTimeout.bind(o);o.addEventListener("click",t=>{const s=t.target.closest?.("a, area[href], input, label, select, summary, textarea");if(!s?.matches("a, area")||!(t.isTrusted||s.hasAttribute("download")))return;const a=t.composedPath(),n=a.slice(a.indexOf(s),-1),c=e=>{e===t&&t.cancelBubble&&!t.defaultPrevented&&l(t,s)};for(const e of n)i.call(e,"click",c);r(()=>{for(const e of n)e.removeEventListener("click",c)})},!0)}
+            hearStoppedLinkClicks(window, (event, linkEl) => {
+              // Only websites and files. A javascript:, #id or relative link is often a button that the page answers itself.
+              const href = resolvedHref(linkEl);
+              const elsewhere = /^(https?|blob-request|data):/.test(href) && !href.startsWith(new RealURL(linkEl.baseURI).origin + "/");
+              if (elsewhere && !linkEl.isContentEditable) onLinkClick(event);
+            });
+          })();
+        } catch (e) {}
+
+        try {
+          if (false) (() => {
+            const z=/^(text|search|url|tel|email|password|number|date|month|week|time|datetime-local)$/;function sendSubmitEvents(o,x){const{document:d,SubmitEvent:K}=o,{apply:C,get:m,getPrototypeOf:D}=Reflect,{stringify:I}=JSON,{max:R}=Math,q=String,s=o.HTMLFormElement.prototype,V=o.Document.prototype,p=m(s,"requestSubmit");let M=!p;const u=d.createElement("form");if(u.addEventListener("submit",t=>{M=!0,t.preventDefault(),t.stopPropagation()}),d.documentElement.append(u),u.requestSubmit?.(),u.remove(),M)return()=>{};const k=o.setTimeout.bind(o),_=o.clearTimeout.bind(o),c=(t,e)=>m(s,e,t),E=new WeakSet,H=t=>/^(submit|image)$/.test(t.type),f=(t,e)=>{if(E.has(t)||!c(t,"isConnected"))return;const n=V.hasFocus.call(d)?"reportValidity":"checkValidity";E.add(t);const r=(c(t,"noValidate")||e?.formNoValidate||s[n].call(t))&&s.dispatchEvent.call(t,new K("submit",{bubbles:!0,cancelable:!0,submitter:e}));E.delete(t),r&&(e?.formMethod||c(t,"method"))==="dialog"&&s.closest.call(t,"dialog")?.close(e?.getAttribute("value")??void 0)},T=t=>t.composedPath().find(e=>e.tagName==="BUTTON"||e.tagName==="INPUT");let b=0,S=0;const O=t=>{b+=t.filter(({target:e,attributeName:n,oldValue:r})=>!n||s.getAttribute.call(e,n)!==r).length},g=new o.MutationObserver(O),h=t=>{O(g.takeRecords());const e=[...c(t,"elements")];return I([b,e.map(n=>[n.checked,q(n.value)])])},N=(t,e)=>{for(const n of[d,t.getRootNode()])g.observe(n,{subtree:!0,childList:!0,attributeOldValue:!0,characterData:!0});return _(S),S=k(()=>g.disconnect(),1e3),h(e)},v=()=>{b++};let L;const F=t=>{const e=T(t);L=t.type==="keydown"&&t.key==="Enter"&&e?.form?N(e,e.form):void 0},P=new WeakMap,W=t=>{const e=T(t);if(e?.form){const n=N(e,e.form);P.set(e,t.isTrusted&&!t.detail&&L||n)}},A=new WeakSet,y=o.EventTarget.prototype,U=Object.freeze({__proto__:null,apply(t,e,n){C(t,e,n),e&&n[0]==="click"&&A.add(e)}}),B=m(y,"addEventListener");y.addEventListener=new Proxy(B,U);const j=t=>{const e=x?.(t);return!!(e?e.onClick:t.onclick)},$=(t,e)=>{const n=t.composedPath(),r=R(n.indexOf(e.form),n.indexOf(e)+1),i=e.hasAttribute("type");return n.slice(0,r).some(l=>j(l)||!i&&A.has(l))},w=Object.entries({click:W,copy:v,DOMActivate:t=>{const e=T(t);t.isTrusted&&e?.form&&H(e)&&!e.matches(":disabled")&&!$(t,e)&&h(e.form)===P.get(e)&&f(e.form,e)},keydown:F,keypress:t=>{const e=t.composedPath()[0],{form:n}=e,r=a=>a.tagName==="INPUT"&&z.test(a.type);if(!t.isTrusted||t.key!=="Enter"||!n||!r(e))return;const i=e.getRootNode(),l=[...c(n,"elements"),...D(i).querySelectorAll.call(i,"input[type=image]")].filter(a=>a.form===n);if(l.filter(r).length===1&&!l.some(H)){const a=L;k(()=>{!t.defaultPrevented&&h(n)===a&&f(n,null)})}},keyup:F,focusin:v,submit:v});for(const[t,e]of w)o.addEventListener(t,e,!0);return s.requestSubmit=function(t){p.call(this,t),f(this,t??null)},()=>{for(const[t,e]of w)o.removeEventListener(t,e,!0);s.requestSubmit=p,y.addEventListener=B}}
+            sendSubmitEvents(window);
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const m=1e3,b=Reflect.apply;function lacksWebgl(e,l=Object.getOwnPropertyDescriptor(e.HTMLCanvasElement.prototype,"getContext")?.value){if(typeof e.WebGLRenderingContext!="function")return!0;if(typeof l!="function")return!1;const u=e.document.createElement("canvas"),o=b(l,u,["webgl"])??b(l,u,["experimental-webgl"]);return o instanceof e.WebGLRenderingContext&&o.getExtension("WEBGL_lose_context")?.loseContext(),o===null}function watchWebgl(e,l){const u=e.setTimeout.bind(e),o=e.HTMLCanvasElement.prototype,i=Object.getOwnPropertyDescriptor(o,"getContext"),f=i?.value;if(!i||typeof f!="function")return()=>{};let s=!1,d=!1,p=!1,c=null;const g=new WeakSet,h=new WeakSet,C=t=>{const{width:n,height:r}=t.getBoundingClientRect();return t.isConnected&&t.ownerDocument===e.document&&n>0&&r>0},a=()=>{d||(d=p)},L=(t,n,r)=>{if(n!=="webgl"&&n!=="webgl2"&&n!=="experimental-webgl"){r&&h.add(t);return}if(r){c=!0;return}s||g.has(t)||(c??(c=!lacksWebgl(e,f)),!c&&(g.add(t),e.addEventListener("error",a),e.addEventListener("unhandledrejection",a),p=!0,u(()=>{p=!1},0),u(()=>{!s&&!h.has(t)&&(d||C(t))&&(s=!0,l())},1e3)))};return Object.defineProperty(o,"getContext",{...i,value:function(...n){const r=b(f,this,n);try{L(this,n[0],r!==null)}catch{}return r}}),()=>{s=!0,e.removeEventListener("error",a),e.removeEventListener("unhandledrejection",a),Object.defineProperty(o,"getContext",i)}}
+            watchWebgl(window, () => realParent.postMessage({ type: 'webglUnavailable' }, '*'));
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const H=Reflect.apply,x=/^(pointer|mouse)(down|up)$|^touch(start|end)$|^click$/,R=500;function gateFocus(t,M){const o=t.document,a=o.hasFocus.bind(o),m=t.setTimeout.bind(t),g=t.queueMicrotask.bind(t),y=t.performance.now.bind(t.performance),L=t.Element;let l=null,i={},E=null,f=!1,d=!1,p=0;const r=(e,n)=>{const s=e,b=s[n];return s[n]=function(...v){const k=t.event;if(a()||y()<p||k?.isTrusted&&x.test(k.type)){H(b,this,v);return}E=o.activeElement,this instanceof L?(this===l||!f)&&(i={...this===l&&i,[n]:v},l=this,f=!0,g(()=>f=!1)):l??(l=o.body),d||(d=!0,M())},()=>{s[n]=b}},S=[r(t,"focus"),r(t.HTMLElement.prototype,"focus"),r(t.SVGElement.prototype,"focus"),r(t.HTMLInputElement.prototype,"select"),r(t.HTMLTextAreaElement.prototype,"select")];let u=null;const T=()=>{const e=u;if(u=null,!a())return;const n=l,s=i;l=null,i={},(o.activeElement===o.body||e===null&&o.activeElement===E)&&o.getSelection()?.isCollapsed!==!1&&(e===null||e==="mouse")&&(n?.localName==="iframe"&&n.blur(),n?.focus({...s.focus?.[0],...e!==null&&{preventScroll:!0}}),s.select&&n?.select())},h=new AbortController,c=(e,n,s=!1)=>t.addEventListener(e,n,{capture:s,signal:h.signal});c("pointerdown",e=>u=e.pointerType,!0),c("pointercancel",()=>u=null,!0),c("blur",()=>{u=null,p=0});for(const e of["pointerdown","contextmenu"])c(e,n=>{n.isTrusted&&(n.button>0||e==="contextmenu")&&(p=y()+R)},!0);return c("click",e=>{e.isTrusted&&u!==null&&!a()&&t.focus(),m(T,0)},!0),c("focus",()=>{d=!1,m(()=>u??T(),0)},!0),()=>{h.abort(),l=null,S.forEach(e=>e())}}
+            gateFocus(window, () => realParent.postMessage({ type: 'focusRefused' }, '*'));
+          })();
+        } catch (e) {}
+
+        // Last, so that if this throws, everything above is already set up.
+        forwardConsole(window.console, (line) => realParent.postMessage({ type: 'console', message: line }, '*'));
+      })();
+    </script>
+  <style id="claude-scrollbar">@layer claude-scrollbar{*{scrollbar-width:thin}html{scrollbar-color:rgb(128 128 128 / 50%) transparent}}</style><script>
+(function(){"use strict";if(window.__coworkHtmlReviewGuest)return;window.__coworkHtmlReviewGuest=2;var READY_TYPE="__cowork_html_review_ready__";var SEL_CLASS="__cwhr-sel";var CONTEXT_LEN=32;var EXACT_CAP=1000;var port=null;var mode=false;var chordLive=false;var altLive=false;var altText=false;var aiming=false;var altPress=false;var tookWords=false;var pointerEl=null;var overField=false;var pins=[];var quotes=[];var quoteRanges=Object.create(null);var hoverEl=null;var selected=null;var hasTextSel=false;var rafPending=false;var _MessageChannel=window.MessageChannel;var _topPost=window.top.postMessage.bind(window.top);var _frame=window.frameElement;function scaled(px){return _frame&&_frame.offsetWidth?px*_frame.getBoundingClientRect().width/ _frame.offsetWidth:px;}function scaledBox(r){var k=scaled(1);return{x:r.left*k,y:r.top*k,w:r.width*k,h:r.height*k};}function visibleText(el){var t=typeof el.innerText==="string"?el.innerText:(el.textContent||"");return t.replace(/\s+/g," ").trim();}var BUBBLE_CURSOR= "url(\"data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'24'%20height%3D'24'%20viewBox%3D'0%200%2024%2024'%3E%3Cpath%20d%3D'M12%20.5h0A11.5%2011.5%200%200%201%2023.5%2012v0A11.5%2011.5%200%200%201%2012%2023.5H2.5a2%202%200%200%201-2-2V12A11.5%2011.5%200%200%201%2012%20.5Z'%20fill%3D'%23fff'%20stroke%3D'rgba(0%2C0%2C0%2C0.22)'%20stroke-width%3D'1'%2F%3E%3C%2Fsvg%3E\") 1 23, url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACjklEQVR4AbRWS2gaURR9TGpiFTUEWpKQkA+EruqizWcRSBRT/G8KKpXiyo0ra1fVNiDFLmypFUo3iht/iO4Uay1FGwtFECl1p6KWLly4CGqrSMTY+wRFQ7WhGYd7Zu697845b+7M8B6BJh+UxcXFG3a7XeTxeHQAC+C12+1+ZLPZhHgMbp8FjLWxAkaj8U48Hg8lEomfIpEoLBaLLTKZTAd4LJFI3kD8HsZ+xGKxoMFgYI9T+JvAtUAg8FylUn3hcDj8ra0t6vLyMmKxWIhCofSAfZyDMRqXy+Wr1eqvPp/vKYjMAEZsRMDpdN6MRCKf+Xz+8cbGBm2kckIAtXShUGgKh8Mnfr9/Ybh0IKDT6a4vLS19EggE+wwGY7jmUj6TyUTQyv35+fmP0MbBexkISKVS+97e3u1LsU0oAo67Go3G1i/pCZjN5t3Nzc0H/zPzPlH/ip8EWvbQYrHs4hwWmN3e3n62traGfZy7MtbX12fYbPYTIKIQOzs7C6urq/cgINVWVlaO4EtjEXq9nken06mksgMZtJthtVp5xNzcHBsEIEWu0Wg0RKVS2USz2WTigFx6hPCkMTfRarXgB6WQzd/j63Q6bdK+nB7j0KnRaCCCIMpTE4D2oEql8m1qAvV6/VSr1U5PIJvN+qFjv6fyBIVC4ZfD4XgJAmekC9RqNZROp1+FQqESCCDSBWCVO1EoFC8wOQZpAnjm0Wj0O/xX94H4HNAzotvtNnreFU6lUgllMplAMpnclcvlp8NURC6Xi8BLGc5N9NvtNqpWq6hcLqN8Pn8OLUkAMe/g4EAOG4WzizcTJpPpA6zFIpfL9Ra2I45/IRgM2lKp1LtisXjs9XpvHR4eHimVythF4n78BwAA//8r8OPFAAAABklEQVQDAPCY8Oae0TJxAAAAAElFTkSuQmCC\") 1 23, default";function injectStyle(){var style=document.createElement("style");var ANY=":not(#__cwhr_)";var MODE="html[data-cwhr-mode]";var COMPOSING=MODE+"[data-cwhr-composing]";var AIM="html[data-cwhr-aim]";style.textContent="."+SEL_CLASS+"{outline:1px solid hsl(40 70% 40%) !important;outline-offset:0;}"+MODE+ANY+","+MODE+" "+ANY+"{cursor:"+BUBBLE_CURSOR+" !important;}"+COMPOSING+ANY+","+COMPOSING+" "+ANY+"{cursor:default !important;}"+AIM+ANY+","+AIM+" "+ANY+"{cursor:"+BUBBLE_CURSOR+" !important;}";(document.head||document.documentElement).appendChild(style);}function isUnique(sel){try{return document.querySelectorAll(sel).length===1;}catch(e){return false;}}function hasInvisibles(s){for(var i=0;i<s.length;i++){var c=s.codePointAt(i);if(c>0xffff)i++;if(c<=0x1f||c===0x061c||c===0x070f||c===0xad||(c>=0x7f&&c<=0x9f)||c===0x115f||c===0x1160||c===0x180e||(c>=0x200b&&c<=0x200f)||(c>=0x202a&&c<=0x202e)||(c>=0x2060&&c<=0x2064)||(c>=0x2066&&c<=0x2069)||c===0x3164||c===0xfeff||(c>=0xfff9&&c<=0xfffb)||c===0xffa0||(c>=0xe0000&&c<=0xe007f)){return true;}}return false;}function escapeAttr(v){return String(v).replace(/\\/g,"\\\\").replace(/"/g,'\\"');}function selectorFor(el){if(el.id&&!hasInvisibles(el.id)&&isUnique("#"+CSS.escape(el.id))){return"#"+CSS.escape(el.id);}for(var i=0;i<el.attributes.length;i++){var attr=el.attributes[i];if(attr.name.indexOf("data-")===0&&attr.value&&!hasInvisibles(attr.value)){var dataSel="["+attr.name+'="'+escapeAttr(attr.value)+'"]';if(isUnique(dataSel))return dataSel;}}var parts=[];var cur=el;while(cur&&cur!==document.body&&cur.nodeType===1&&parts.length<10){var sel=cur.tagName.toLowerCase();var parent=cur.parentElement;if(parent){var sameTag=[];for(var c=0;c<parent.children.length;c++){if(parent.children[c].tagName===cur.tagName)sameTag.push(parent.children[c]);}if(sameTag.length>1){sel+=":nth-of-type("+(sameTag.indexOf(cur)+1)+")";}}parts.unshift(sel);if(parent&&parent.id&&!hasInvisibles(parent.id)&&isUnique("#"+CSS.escape(parent.id))){parts.unshift("#"+CSS.escape(parent.id));return parts.join(" > ");}cur=parent;}if(cur===document.body){parts.unshift("body");return parts.join(" > ");}return":not(*)";}function descriptorFor(el){var tag="<"+el.tagName.toLowerCase()+">";var idPart=el.id?" #"+el.id:"";var text=visibleText(el).slice(0,60);var textPart=text?' "'+text+'"':"";var section=el.parentElement;while(section&&(!section.id||section.id.indexOf("artifacts-component-root")===0)){section=section.parentElement;}var sectionPart=section&&section.id?" in #"+section.id:"";return(tag+idPart+textPart+sectionPart).slice(0,400);}function textOffset(node,offset){var body=document.body;if(!body)return-1;try{var pre=document.createRange();pre.selectNodeContents(body);pre.setEnd(node,offset);return pre.toString().length;}catch(e){return-1;}}function rangeForOffsets(start,end){var body=document.body;if(!body)return null;var walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT);var acc=0;var range=document.createRange();var haveStart=false;var t;while((t=walker.nextNode())){var next=acc+t.length;if(!haveStart&&start<next){range.setStart(t,start-acc);haveStart=true;}if(haveStart&&end<=next){range.setEnd(t,end-acc);return range;}acc=next;}return null;}function locateQuote(text,q){var ex=q.exact;if(!ex)return null;var hint=q.startOffset>=0?q.startOffset:0;if(text.slice(hint,hint+ex.length)===ex){return{start:hint,end:hint+ex.length};}var best=-1;var bestScore=-1;var bestDist=Infinity;var scanned=0;for(var idx=text.indexOf(ex);idx!==-1&&++scanned<=1000;idx=text.indexOf(ex,idx+1)){var before=text.slice(Math.max(0,idx-CONTEXT_LEN),idx);var after=text.slice(idx+ex.length,idx+ex.length+CONTEXT_LEN);var sc=0;for(var i=1;i<=q.prefix.length&&i<=before.length;i++){if(q.prefix[q.prefix.length-i]!==before[before.length-i])break;sc++;}for(var j=0;j<q.suffix.length&&j<after.length;j++){if(q.suffix[j]!==after[j])break;sc++;}var dist=Math.abs(idx-hint);if(sc>bestScore||(sc===bestScore&&dist<bestDist)){best=idx;bestScore=sc;bestDist=dist;}}return best===-1?null:{start:best,end:best+ex.length};}function collectLineRects(range,cap){var out=[];var rects=range.getClientRects();for(var i=0;i<rects.length&&out.length<cap;i++){var r=rects[i];if(r.width>0&&r.height>0){out.push(scaledBox(r));}}return out;}function reportTextSel(full,alt){if(!port)return;var sel=window.getSelection();var r=sel&&!sel.isCollapsed&&sel.rangeCount>0?sel.getRangeAt(0):null;if(!r||!document.body||!document.body.contains(r.commonAncestorContainer)){if(hasTextSel){hasTextSel=false;port.postMessage({type:"textClear"});}return;}hasTextSel=true;var br=r.getBoundingClientRect();var msg={type:"textCapture",rect:scaledBox(br),lineRects:collectLineRects(r,80),};if(full){var live=document.body.textContent||"";var so=textOffset(r.startContainer,r.startOffset);var eo=textOffset(r.endContainer,r.endOffset);if(so<0||eo<0||eo<=so){hasTextSel=false;port.postMessage({type:"textClear"});return;}var capped=Math.min(eo,so+EXACT_CAP);if(capped<eo){var hc=live.charCodeAt(capped-1);if(hc>=0xd800&&hc<=0xdbff)capped--;}if(capped<=so){port.postMessage(msg);return;}var pStart=Math.max(0,so-CONTEXT_LEN);var pc=live.charCodeAt(pStart);if(pc>=0xdc00&&pc<=0xdfff)pStart++;var sEnd=Math.min(live.length,capped+CONTEXT_LEN);if(sEnd<live.length){var sc=live.charCodeAt(sEnd-1);if(sc>=0xd800&&sc<=0xdbff)sEnd--;}msg.exact=live.slice(so,capped);msg.prefix=live.slice(pStart,so);msg.suffix=live.slice(capped,sEnd);msg.startOffset=so;msg.endOffset=capped;msg.alt=alt===true;}port.postMessage(msg);}function clearSelection(){if(selected){selected.classList.remove(SEL_CLASS);selected=null;}}var cursorPending=false;var cursorX=-1;var cursorY=-1;function flushCursor(){cursorPending=false;if(!port)return;var hover=null;if(hoverEl&&hoverEl.nodeType===1&&hoverEl!==document.body&&hoverEl!==document.documentElement){var r=hoverEl.getBoundingClientRect();if(r.width>0||r.height>0){hover=scaledBox(r);}}port.postMessage({type:"cursor",x:scaled(cursorX),y:scaled(cursorY),hover:hover});}function scheduleCursor(){if(!cursorPending){cursorPending=true;requestAnimationFrame(flushCursor);}}function isField(t){return!!t&&(t.isContentEditable===true||t.tagName==="INPUT"||t.tagName==="TEXTAREA"||t.tagName==="SELECT");}function aims(ev){return altLive&&!mode&&!overField&&ev.altKey&&!ev.ctrlKey&&!ev.metaKey&&!ev.shiftKey&&!document.pointerLockElement&&!document.fullscreenElement;}function setAiming(on){if(on===aiming)return;aiming=on;document.documentElement.toggleAttribute("data-cwhr-aim",on);if(!on&&!mode)hideHover();}function deepTarget(ev){return ev.composedPath?ev.composedPath()[0]:ev.target;}function onAltKey(ev){if(altPress)return;setAiming(!!pointerEl&&aims(ev));if(aiming){hoverEl=pointerEl;cursorX=cursorY=0;scheduleCursor();}}function onMouseDown(ev){overField=isField(deepTarget(ev));altPress=ev.button===0&&aims(ev);if(!altPress)return;window.focus();var s=window.getSelection();if(s&&!s.containsNode(ev.target,true))s.removeAllRanges();}function onMouseMove(ev){pointerEl=ev.target;if(!(ev.buttons&1)){altPress=false;overField=isField(deepTarget(ev));setAiming(aims(ev));}if(!(mode||aiming)||!port)return;var de=document.documentElement;if(ev.clientX>=de.clientWidth||ev.clientY>=de.clientHeight){cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();return;}cursorX=ev.clientX;cursorY=ev.clientY;hoverEl=ev.target;scheduleCursor();}function hideHover(){cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();}function onMouseLeave(){pointerEl=null;setAiming(false);if(mode&&port)hideHover();}function onClick(ev){if(!port)return;var alt=altPress&&!mode&&ev.detail>0;altPress=false;if(!mode&&!alt){var s=window.getSelection();if(!s||s.isCollapsed)port.postMessage({type:"clickAway"});return;}ev.preventDefault();ev.stopImmediatePropagation();if(alt&&tookWords)return;var el=ev.target;if(!el||el.nodeType!==1||el===document.documentElement)return;if(el===document.body&&el.firstElementChild){}clearSelection();selected=el;el.classList.add(SEL_CLASS);var rect=el.getBoundingClientRect();var pinX=rect.width>0?(ev.clientX-rect.left)/ rect.width:0.5;var pinY=rect.height>0?(ev.clientY-rect.top)/ rect.height:0.5;port.postMessage({type:"capture",selector:selectorFor(el).slice(0,1000),textHint:visibleText(el).slice(0,300),descriptor:descriptorFor(el),pinX:Math.min(1,Math.max(0,pinX)),pinY:Math.min(1,Math.max(0,pinY)),clientX:scaled(ev.clientX),clientY:scaled(ev.clientY),rectLeft:scaled(rect.left),rectTop:scaled(rect.top),alt:alt,});}var keyEl=null;var keyAt=-1;function collectBlocks(el,out){for(var c=el.firstElementChild;c&&out.length<2000;c=c.nextElementSibling){var drawn=c.getClientRects().length>0;var own=/^(tr|img|svg|canvas|video|iframe|input|select|textarea|button|pre)$/i.test(c.tagName);for(var n=c.firstChild;n&&!own;n=n.nextSibling)own=n.nodeType===3&&/\S/.test(n.data);if(drawn&&own)out.push(c);var inner=!own||c.querySelector("p,h1,h2,h3,h4,h5,h6,li")?c:null;if(inner&&(drawn||getComputedStyle(c).display==="contents"))collectBlocks(inner,out);}return out;}function step(by){if(!mode||by===null)return onMouseLeave();var blocks=collectBlocks(document.body,[]);var i=blocks.indexOf(keyEl);if(i<0&&keyEl)i=keyAt;if(i<0)i=blocks.findIndex(function(b){return b.getBoundingClientRect().top>=0;});else i+=by;i=Math.max(0,Math.min(blocks.length-1,i));keyEl=hoverEl=blocks[i]||null;keyAt=i;if(!keyEl)return;keyEl.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});cursorX=cursorY=0;scheduleCursor();var tag=keyEl.tagName.toLowerCase();var label=keyEl.getAttribute("aria-label");var drawn=tag==="svg"||tag==="canvas"||keyEl.getAttribute("role")==="img";var text=(drawn&&label)||visibleText(keyEl)||keyEl.getAttribute("alt")||label||"";port.postMessage({type:"block",text:text.slice(0,300),tag:tag,index:i,count:blocks.length});}function pick(){if(!mode||!keyEl||!keyEl.isConnected)return;var r=keyEl.getBoundingClientRect();var nothing=function(){};onClick({target:keyEl,clientX:Math.max(0,r.left)+Math.min(12,r.width/ 2),clientY:Math.max(0,r.top)+Math.min(12,r.height/ 2),preventDefault:nothing,stopImmediatePropagation:nothing,});}function reportRects(){rafPending=false;if(!port)return;if(selected){var sr=scaledBox(selected.getBoundingClientRect());port.postMessage({type:"selRect",left:sr.x,top:sr.y,w:sr.w,h:sr.h,found:(sr.w>0||sr.h>0)&&document.documentElement.contains(selected),});}var rects=[];for(var i=0;i<pins.length;i++){var p=pins[i];var el=null;try{el=document.querySelector(p.selector);}catch(e){el=null;}if(!el){rects.push({id:p.id,x:0,y:0,found:false});continue;}var r=el.getBoundingClientRect();if(r.width===0&&r.height===0){rects.push({id:p.id,x:0,y:0,found:false});continue;}rects.push({id:p.id,x:scaled(r.left+p.pinX*r.width),y:scaled(r.top+p.pinY*r.height),found:true,});}var quoteRects=[];if(quotes.length>0){var live=null;for(var qi=0;qi<quotes.length;qi++){var q=quotes[qi];var qr=quoteRanges[q.id];if(qr===undefined){if(live===null){live=(document.body&&document.body.textContent)||"";}var loc=locateQuote(live,q);qr=(loc&&rangeForOffsets(loc.start,loc.end))||null;quoteRanges[q.id]=qr;}var qlr=qr?collectLineRects(qr,80):[];quoteRects.push(qlr.length>0?{id:q.id,found:true,lineRects:qlr}:{id:q.id,found:false,lineRects:[]});}}if(revealId!==null&&!revealed&&reveal())return reportRects();sentScrollY=window.scrollY||0;port.postMessage({type:"rects",rects:rects,quoteRects:quoteRects,scrollY:sentScrollY,reveal:revealId,});}var revealId=null;var revealed=false;function endReveal(){revealId=null;}function revealAgain(){revealed=false;scheduleRects();}function reveal(){var pin=pins.find(function(p){return p.id===revealId;});var range=quoteRanges[revealId];var el=null;try{el=pin?document.querySelector(pin.selector):range&&range.startContainer.parentElement;}catch(e){return;}if(!el||(pin?el:range).getBoundingClientRect().height===0)return;revealed=true;function spot(){var r=(pin?el:range).getBoundingClientRect();return{x:r.left+(pin?pin.pinX*r.width:1),y:r.top+(pin?pin.pinY*r.height:1),};}var at=spot();if(el.contains(document.elementFromPoint(at.x,at.y)))return;function centre(scroller,style,r){var p=spot();var locked=/hidden|clip/;var movesX=!locked.test(style.overflowX)&&(p.x<r.left||p.x>r.right);scroller.scrollBy({left:movesX?p.x-(r.left+r.right)/ 2:0,top:locked.test(style.overflowY)?0:p.y-(r.top+r.bottom)/ 2,behavior:"instant",});}var root=document.documentElement;for(var box=el;box!==root;box=box.parentElement){var own=getComputedStyle(box);if(box!==el||!pin)centre(box,own,box.getBoundingClientRect());if(own.position==="fixed")return true;}var page=getComputedStyle(root).overflow==="visible"?document.body:root;centre(window,getComputedStyle(page),new DOMRect(0,0,window.innerWidth,window.innerHeight));return true;}function scheduleRects(){if(rafPending)return;rafPending=true;var done=false;function run(){if(done)return;done=true;reportRects();}requestAnimationFrame(run);setTimeout(run,150);}var sentScrollY=0;function scheduleAnchoredRects(){if(selected||pins.length>0||quotes.length>0)scheduleRects();}function setMode(on){mode=!!on;setAiming(false);document.documentElement.toggleAttribute("data-cwhr-mode",mode);if(!mode){hoverEl=keyEl=null;if(altLive)hideHover();clearSelection();}}function setComposing(open){document.documentElement.toggleAttribute("data-cwhr-composing",!!open);}function onPortMessage(ev){var data=ev.data;if(!data)return;if(data.type==="mode")setMode(data.on);else if(data.type==="composing")setComposing(data.open);else if(data.type==="chordLive")chordLive=!!data.on;else if(data.type==="alt"){altLive=!!data.on;altText=!!data.text;setAiming(false);}else if(data.type==="step")step(data.by);else if(data.type==="pick")pick();else if(data.type==="reveal"){revealId=data.id;revealed=false;reportRects();}else if(data.type==="pins"){pins=Array.isArray(data.pins)?data.pins:[];scheduleRects();}else if(data.type==="quotes"){quotes=Array.isArray(data.quotes)?data.quotes:[];quoteRanges=Object.create(null);scheduleRects();}else if(data.type==="clearSelection"){clearSelection();}else if(data.type==="clearTextSel"){var ts=window.getSelection();if(ts)ts.removeAllRanges();if(hasTextSel)port.postMessage({type:"textClear"});hasTextSel=false;}else if(data.type==="restoreScroll"){var ry=Number(data.y);if(isFinite(ry)&&ry>0){window.scrollTo(0,ry);window.addEventListener("load",function(){window.scrollTo(0,ry);});}}}function start(){injectStyle();var channel=new _MessageChannel();port=channel.port1;port.onmessage=onPortMessage;_topPost({type:READY_TYPE,token:"6b31c131-bb02-430b-b623-7895f14f5b04"},"*",[channel.port2]);document.addEventListener("mousemove",onMouseMove,true);document.documentElement.addEventListener("mouseleave",onMouseLeave);document.addEventListener("click",onClick,true);function onSelCommit(){reportTextSel(true);}document.addEventListener("mousedown",onMouseDown,true);document.addEventListener("mouseup",function(){var s=window.getSelection();tookWords=altPress&&altText&&!!s&&/\S/.test(s.toString());reportTextSel(true,tookWords);},true);document.addEventListener("dragstart",function(ev){if(altPress)ev.preventDefault();},true);document.addEventListener("keyup",onSelCommit,true);document.addEventListener("keyup",onAltKey,true);document.addEventListener("keydown",onAltKey,true);window.addEventListener("blur",function(){setAiming(false);});document.addEventListener("selectionchange",function(){var s=window.getSelection();if(hasTextSel&&(!s||s.isCollapsed))reportTextSel(false);});document.addEventListener("keydown",function(ev){if(ev.key==="Escape"&&port)port.postMessage({type:"dismiss"});if(chordLive&&port&&ev.altKey){var editable=isField(deepTarget(ev));if(!editable&&ev.code==="KeyC"&&!ev.metaKey&&!ev.ctrlKey&&!ev.shiftKey)ev.preventDefault();if(!ev.repeat){port.postMessage({type:"chord",key:ev.key,code:ev.code,meta:ev.metaKey,ctrl:ev.ctrlKey,shift:ev.shiftKey,composing:ev.isComposing===true,editable:editable,});}}},true);var textSelPending=false;function scheduleTextSel(){if(textSelPending)return;textSelPending=true;requestAnimationFrame(function(){textSelPending=false;reportTextSel(false);});}function onLayoutChange(){scheduleRects();if((mode||aiming)&&hoverEl)scheduleCursor();if(hasTextSel)scheduleTextSel();}window.addEventListener("scroll",onLayoutChange,true);window.addEventListener("resize",onLayoutChange);window.addEventListener("resize",revealAgain);window.addEventListener("load",revealAgain);["wheel","pointerdown","mousedown","keydown"].forEach(function(type){window.addEventListener(type,endReveal,{capture:true,passive:true});});var observer=new MutationObserver(function(){quoteRanges=Object.create(null);scheduleAnchoredRects();if(hasTextSel)scheduleTextSel();});function observe(){if(document.body)observer.observe(document.body,{childList:true,subtree:true});}if(document.body)observe();else document.addEventListener("DOMContentLoaded",observe);setInterval(function(){if((window.scrollY||0)!==sentScrollY)scheduleRects();else scheduleAnchoredRects();},2000);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",start);}else{start();}})();
+</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>60 markets, 24 months of Netflix prime-time streaming speed</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=IBM+Plex+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+:root{--paper:#faf9f4;--ground:#f4f2eb;--ink:#222a2e;--muted:#59656a;--accent:#416f99;--attention:#a34828;--attention-bg:#f6ebe3;--secondary:#a6b4bd;--line:#ccd2d0;--grid:#e0e3df;--mid:#7e8e98;--mono:'IBM Plex Mono',ui-monospace,monospace;--sans:'IBM Plex Sans',system-ui,Arial,sans-serif;--ease:cubic-bezier(.2,.7,.2,1)}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--ground);color:var(--ink);font-family:var(--sans);-webkit-font-smoothing:antialiased}
+button{font-family:inherit;cursor:pointer;color:inherit}
+button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+h1,h2,p{margin:0}
+.mono{font-family:var(--mono)}
+.wrap{max-width:1200px;margin:0 auto;padding:0 40px}
+/* header */
+#top{position:fixed;top:0;left:0;right:0;height:56px;z-index:30;background:var(--paper);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:16px;padding:0 28px}
+.brand{display:flex;align-items:center;gap:10px;border:0;background:none;padding:0;text-align:left}
+.brand b{display:block;font-size:18px;letter-spacing:-.02em;line-height:1.1}.brand b i{font-style:normal;color:var(--accent)}
+.brand small{display:block;font:9px var(--mono);letter-spacing:.14em;color:var(--muted)}
+.info{width:26px;height:26px;margin-left:-6px;border-radius:13px;border:1px solid var(--secondary);background:#fff;color:var(--accent);font:italic 600 14px Georgia,serif;padding:0}
+#now{flex:1;text-align:center;font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#now b{color:var(--ink)}
+.seg{display:flex;border:1px solid var(--line);border-radius:19px;overflow:hidden;background:#fff}
+.seg button{min-height:36px;padding:0 14px;border:0;background:transparent;font-size:13px;font-weight:600;display:flex;align-items:center;gap:7px}
+.seg .sh{display:none}.seg button[aria-pressed=true]{background:var(--ink);color:var(--paper)}
+.pill{min-height:38px;padding:0 16px;border-radius:19px;border:1px solid var(--line);background:#fff;font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px}
+.pill.cta{background:var(--accent);border-color:var(--accent);color:#fff;padding:0 18px}
+#bar{position:fixed;top:56px;left:0;right:0;height:52px;z-index:28;background:var(--ink);box-shadow:0 8px 18px -10px rgba(34,42,46,.45);opacity:0;transform:translateY(-8px);transition:all .22s var(--ease);pointer-events:none}
+#bar.on{opacity:1;transform:none}
+#bar .in{max-width:1120px;margin:0 auto;height:100%;display:flex;align-items:center;gap:14px;padding:0 2px}
+#bar .k{font:600 11px var(--mono);letter-spacing:.1em;color:#9cc0e0;white-space:nowrap}
+#bar .t{font-size:17px;font-weight:700;letter-spacing:-.01em;color:var(--paper);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#bar .r{margin-left:auto;font:11px var(--mono);color:var(--secondary);white-space:nowrap}
+#bar .pg{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(166,180,189,.28)}#bar .pg i{display:block;height:100%;width:0;background:#7fa7cc;transition:width .1s linear}
+#bar .gb{margin-left:auto;pointer-events:none;display:none;align-items:center;gap:6px;min-height:30px;padding:0 8px 0 12px;border-radius:15px;border:1px solid rgba(166,180,189,.55);background:transparent;color:#e3e8eb;font:11px var(--mono);white-space:nowrap}
+#bar.on .gb{pointer-events:auto}#bar.g .gb{display:flex}#bar.g .r{display:none}
+#bar .gb i{width:16px;height:16px;border-radius:8px;border:1px solid #9cc0e0;color:#9cc0e0;font:italic 600 11px Georgia,serif;display:inline-flex;align-items:center;justify-content:center}
+#bar .gb[aria-expanded=true]{background:rgba(250,249,244,.14)}
+#bar .gb.b{border-color:#e8a98a;background:rgba(232,169,138,.2);color:#f7d3bf;font-weight:700}#bar .gb.b i,#bar .gb.cd i{border-color:currentColor;color:inherit}
+#bar .gb.cd{border-color:#e0764b;background:#c4562f;color:#fff;font-weight:700;box-shadow:0 0 0 3px rgba(196,86,47,.3)}
+#gp{position:fixed;top:114px;right:max(12px,calc((100vw - 1120px)/2));width:360px;max-width:calc(100vw - 24px);z-index:44;background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px;box-shadow:0 18px 40px -12px rgba(34,42,46,.35);opacity:0;transform:translateY(-6px);pointer-events:none;transition:all .2s var(--ease)}
+#gp.open{opacity:1;transform:none;pointer-events:auto}
+#gp .t1{display:flex;justify-content:space-between;align-items:center;gap:12px}#gp .t1 span{font:600 10px var(--mono);letter-spacing:.12em;color:var(--muted)}
+#gp .xb{width:26px;height:26px;border-radius:13px;font-size:14px;line-height:1}
+#gp .rule{font-size:14px;line-height:1.45;margin:6px 0 12px}
+#gp .gr{display:grid;grid-template-columns:84px minmax(0,1fr) 52px;gap:10px;align-items:center;padding:5px 0;font:11px var(--mono)}
+#gp .gr u{display:block;height:8px;border-radius:4px;background:#e6e9e7;overflow:hidden}#gp .gr u i{display:block;height:100%;background:var(--accent);border-radius:4px}
+#gp .gr em{font-style:normal;text-align:right;color:var(--muted)}
+#gp .gr.lo{color:var(--attention);font-weight:600}#gp .gr.lo u i{background:var(--attention)}#gp .gr.lo em{color:var(--attention)}
+#gp .wk{font-size:12px;color:var(--muted);margin-top:8px;line-height:1.45}
+#gp .sc{display:flex;gap:6px;margin-top:12px;flex-wrap:wrap}#gp .sc span{font:10px var(--mono);padding:3px 8px;border-radius:11px;border:1px solid var(--line);color:var(--muted)}
+#gp .sc span.cur{background:var(--ink);border-color:var(--ink);color:#fff;font-weight:600}#gp .sc span.cur.att{background:var(--attention);border-color:var(--attention)}
+#gp .nt{font-size:12px;line-height:1.45;margin-top:10px;color:var(--muted)}
+#mtrail{position:fixed;left:16px;top:124px;width:136px;z-index:20;opacity:0;pointer-events:none;transition:opacity .3s var(--ease)}#mtrail.on{opacity:1;pointer-events:auto}
+#mtrail .lbl{font:9px var(--mono);letter-spacing:.14em;color:#8a969b;margin-bottom:8px}
+#mtrail button{display:block;width:100%;text-align:left;border:0;background:transparent;padding:5px 0}#mtrail button.ch{padding:3px 0 3px 12px}
+#mtrail b{display:block;font:600 10px var(--mono);letter-spacing:.06em;color:#8a969b}
+#mtrail span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:11px;line-height:1.3;margin-top:1px;color:var(--muted)}
+#mtrail .cur b{color:var(--accent)}#mtrail .cur span{color:var(--ink);font-weight:600}#mtrail .flag b{color:var(--attention)}
+@media (max-width:1439px){#mtrail{display:none}}
+/* hero */
+#hero{position:relative;overflow:hidden;margin-top:56px;background:var(--ground);border-bottom:2px solid var(--ink)}
+#hero .img{position:absolute;inset:0;background-size:cover;background-position:center;opacity:.05;mix-blend-mode:multiply;pointer-events:none}
+#hero .wrap{position:relative;padding-top:48px;padding-bottom:52px}
+#hero .panel{background:rgba(255,255,255,.3);backdrop-filter:blur(1.5px);border:1px solid rgba(204,210,208,.55);border-radius:16px;padding:44px 48px 40px}
+.kick{font:600 12px var(--mono);letter-spacing:.14em;color:var(--accent)}
+#hero h1{margin:18px 0;font-size:76px;line-height:1;letter-spacing:-.035em;font-weight:700;max-width:1040px}
+#hero .lede{font-size:21px;line-height:1.5;color:var(--muted);max-width:780px}
+.acts{display:flex;gap:12px;margin-top:30px;align-items:center;flex-wrap:wrap}
+.btn{min-height:52px;padding:0 26px;border-radius:26px;border:1px solid var(--ink);background:var(--ink);color:var(--paper);font-size:15px;font-weight:600}
+.btn.alt{background:#fff;border-color:var(--accent);color:var(--accent)}
+.acts span{font-size:13px;color:var(--muted)}
+.tiles{display:flex;gap:12px;margin-top:36px;flex-wrap:wrap}
+.tile{border:1px solid var(--line);background:rgba(250,249,244,.92);border-radius:10px;padding:12px 18px;text-align:left}
+.tile b{display:block;font:600 26px var(--mono)}.tile small{font-size:12px;color:var(--muted)}
+.tile.dash{border:1px dashed var(--accent);background:#fff;color:var(--accent)}.tile.dash small{color:var(--accent);font-weight:500}
+#jump{background:var(--paper);border-bottom:1px solid var(--line)}
+#jump .wrap{padding-top:18px;padding-bottom:18px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#jump span{font-size:12px;color:var(--muted);margin-right:4px}
+.chip{font-size:13px;padding:7px 12px;border-radius:16px;border:1px solid var(--line);background:#fff}
+.chip.sub{margin-left:8px}.chip b{font:600 13px var(--mono)}
+.chip.cur{background:var(--ink);border-color:var(--ink);color:var(--paper)}
+/* sections */
+main .wrap{padding-bottom:100px}
+section.q{scroll-margin-top:124px;margin-top:64px}
+section.q.sub{margin-left:44px;padding-left:24px;border-left:1px solid var(--secondary);margin-top:28px}
+#data{scroll-margin-top:124px;padding-top:56px}
+.head{border-top:3px solid var(--ink);padding-top:22px;padding-bottom:8px}
+.sub .head{border-top-width:1px}
+.head h2,.dh h2{margin:10px 0 14px;font-size:44px;line-height:1.08;letter-spacing:-.025em;font-weight:700;max-width:960px}
+.dh{border-top:3px solid var(--ink);padding-top:22px}
+.dh p{margin:0 0 24px;font-size:17px;line-height:1.55;color:#343d41;max-width:820px}
+.ans{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:16px 20px;max-width:900px}
+.ans small{font:11px var(--mono);letter-spacing:.1em;color:var(--muted)}.ans div{font-size:18px;line-height:1.5;margin-top:4px}
+.tags{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.tag{font:11px var(--mono);padding:4px 10px;border:1px solid var(--line);border-radius:12px;color:var(--muted);background:var(--paper)}
+.tag.g{border-color:var(--accent);color:var(--accent);background:#fff;font-weight:600}.tag.g.warn{border-color:var(--attention);color:var(--attention);background:var(--attention-bg);font-weight:700}.tag.g.strong{background:var(--attention);color:#fff}
+.tg{margin-left:auto;min-height:32px;padding:0 12px;border-radius:16px;border:1px solid var(--line);background:#fff;font-size:12px}
+.tg .tgc{display:none}.q.fold .tg .tgo{display:none}.q.fold .tg .tgc{display:inline}
+.q.fold .tg{min-height:36px;padding:0 16px;border-radius:18px;border-color:var(--accent);color:var(--accent);font-size:13px;font-weight:600}
+.q.fold .head{padding-bottom:4px}.q.fold .rest{display:none}.q.hid{display:none}
+.chip.alltg{margin-left:auto;border-color:var(--accent);color:var(--accent);font-weight:600}
+.full .tg,.full .alltg{display:none}.full .q.fold .rest{display:block}.full .q.hid{display:block}
+.link{min-height:44px;padding:0 18px;border-radius:22px;border:1px solid var(--accent);background:#fff;color:var(--accent);font-size:14px;font-weight:600;white-space:nowrap}
+/* beats */
+.beat{display:grid;grid-template-columns:372px minmax(0,1fr);gap:48px;padding:40px 0;border-bottom:1px solid var(--line);align-items:start}
+.full .beat{padding:30px 0}
+.beat .tx{opacity:.3;transform:translateY(14px);transition:all .6s var(--ease)}
+.beat .cd{background:#fff;border:1px solid var(--line);border-radius:12px;padding:22px;min-height:140px;opacity:.12;transform:translateY(30px);transition:all .75s var(--ease) .1s;min-width:0}
+.beat.on .tx,.beat.on .cd,.full .beat .tx,.full .beat .cd{opacity:1;transform:none}
+.facet{font:600 11px var(--mono);letter-spacing:.1em;color:var(--muted);display:flex;align-items:center;gap:8px}
+.facet i{width:8px;height:8px;border-radius:50%;background:#fff;border:1.5px solid var(--accent);transition:background .4s}
+.beat.on .facet i,.full .facet i{background:var(--accent)}
+.beat h3{font-size:24px;font-weight:700;line-height:1.22;margin:10px 0 12px;letter-spacing:-.015em}
+.beat p{font-size:16px;line-height:1.65;color:#343d41}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
+.c{font:10px var(--mono);padding:3px 8px;border-radius:11px;border:1px solid var(--line);color:var(--muted)}
+.c.s{border-color:var(--attention);color:var(--attention)}.c.d{border-color:#e0c2b2;color:var(--attention);background:var(--attention-bg)}.c.x{border-style:dashed;border-color:var(--secondary)}
+.ct{font-size:14px;font-weight:600;margin-bottom:10px}.cap{font-size:12px;color:var(--muted);margin-top:10px;line-height:1.45}
+.cw{overflow:hidden}.cv{position:relative;width:620px;height:240px;transform-origin:0 0}
+.m{position:absolute;display:block;transition:transform .8s var(--ease),opacity .6s var(--ease);transition-delay:calc(var(--i,0)*70ms)}
+.m.ax{transform-origin:0 50%;transform:scaleX(0)}.m.ay{transform-origin:50% 100%;transform:scaleY(0)}.m.ac{transform-origin:50% 50%;transform:scaleX(0)}.m.af{opacity:0}.m.as{transform-origin:0 50%;transform:rotate(var(--r)) scaleX(0)}
+.beat.on .m.ax,.beat.on .m.ac,.pcard.act .m.ax,.pcard.act .m.ac{transform:scaleX(1)}.beat.on .m.ay,.pcard.act .m.ay{transform:scaleY(1)}.beat.on .m.af,.pcard.act .m.af{opacity:1}.beat.on .m.as,.pcard.act .m.as{transform:rotate(var(--r)) scaleX(1)}
+.full .m{transition:none}.full .m.ax,.full .m.ac{transform:scaleX(1)}.full .m.ay{transform:scaleY(1)}.full .m.af{opacity:1}.full .m.as{transform:rotate(var(--r)) scaleX(1)}
+.lab{position:absolute;font:11px var(--mono);color:var(--muted);white-space:nowrap;transition:opacity .6s var(--ease);transition-delay:calc(var(--i,0)*70ms + .2s)}
+.lab.af{opacity:0}.beat.on .lab.af,.pcard.act .lab.af,.full .lab.af{opacity:1}
+.lab.anno{color:var(--ink);font-weight:500;background:#fff;border:1px solid var(--line);border-radius:4px;padding:3px 7px}
+.lab.cat{font-family:var(--sans);font-size:12px;color:var(--ink);text-align:right}
+.small11{font-size:11px;line-height:1.25}
+.hatch{background:repeating-linear-gradient(45deg,#fff 0 4px,#e6c6b4 4px 7px);border:1.5px dashed var(--attention)}
+.take{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.take div{border:1px solid var(--line);border-radius:10px;padding:14px;background:var(--paper)}.take b{display:block;font:600 28px var(--mono);color:var(--accent)}.take small{display:block;font-size:12px;color:var(--muted);margin-top:4px;line-height:1.35}
+.eyebrow{font:11px var(--mono);letter-spacing:.1em;color:var(--muted);margin-bottom:12px}
+.fl{display:flex;flex-direction:column;gap:10px}
+.fl button{display:flex;align-items:center;gap:14px;text-align:left;padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--paper)}
+.fl b{font:600 12px var(--mono);color:var(--accent);min-width:38px}.fl span{flex:1;font-size:15px;font-weight:500}.fl em{font-style:normal;font-size:13px;color:var(--accent);font-weight:600}
+.note{padding:12px 14px;border:1px dashed var(--secondary);border-radius:10px;font-size:14px;line-height:1.5;color:#343d41;margin-bottom:10px}
+/* pinned-chart mode: chart stage stays centred, content swaps per beat */
+.pin-only{display:none}.pin .pin-only{display:grid}.pin .flow-only{display:none}
+.pgrid{grid-template-columns:372px minmax(0,1fr);gap:48px;align-items:stretch;padding-top:12px}
+.prail{grid-column:2;grid-row:1;position:relative}.ptexts{grid-column:1;grid-row:1}
+.pstage{position:sticky;top:max(124px,calc(50vh - 156px));height:420px}
+.pcard{position:absolute;left:0;top:0;width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;background:#fff;border:1px solid var(--line);border-radius:12px;padding:22px;opacity:0;transition:opacity .35s var(--ease);pointer-events:none;z-index:1}
+.pcard.act{opacity:1;pointer-events:auto;z-index:2}
+.pcard .m{transition:none}.pcard .m.ax,.pcard .m.ac{transform:scaleX(1)}.pcard .m.ay{transform:scaleY(1)}.pcard .m.af{opacity:1}.pcard .m.as{transform:rotate(var(--r)) scaleX(1)}.pcard .lab.af{opacity:1}
+.pb{min-height:470px;padding:40px 0 36px 18px;border-left:3px solid transparent;opacity:.25;transition:opacity .5s var(--ease)}
+.pb:last-child{min-height:340px}.pb.act{opacity:1;border-left-color:var(--accent)}
+.pb h3{font-size:26px;font-weight:700;line-height:1.2;margin:10px 0 12px;letter-spacing:-.015em}.pb p{font-size:17px;line-height:1.65;color:#343d41}
+.pb .facet i{background:var(--accent)}
+/* data summary */
+.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:18px 20px}
+.card.p{background:var(--paper)}
+.df{display:grid;font-size:12px}
+.df span{padding:7px 6px;border-bottom:1px solid var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:var(--mono)}
+.df span.h{font-size:10px;color:var(--muted);letter-spacing:.06em;font-weight:600;background:var(--paper)}
+.df span.n{font-family:var(--sans)}.df span.miss{color:var(--attention);background:var(--attention-bg);font-weight:600;font-size:11px}.df span.one{color:var(--accent);font-weight:600}
+.split{display:flex;height:26px;border-radius:6px;overflow:hidden;border:1px solid var(--line);margin-top:16px}
+.split i{font:11px var(--mono);font-style:normal;display:flex;align-items:center;padding-left:10px;white-space:nowrap;overflow:hidden}
+.split .y{background:var(--accent);color:#fff;width:0;transition:width .8s var(--ease)}.split .n{flex:1;background:var(--paper)}
+#datab.on .split .y,.full .split .y{width:var(--w)}
+.grid4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-top:14px}
+.grid2{display:grid;grid-template-columns:1.1fr 1fr;gap:14px;margin-top:14px}
+.mini .t{font-size:14px;font-weight:600}.mini .s{font-size:11px;color:var(--muted);margin:2px 0 12px}
+.hb{margin-bottom:9px}.hb div{display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px}.hb em{font:normal 11px var(--mono);color:var(--muted)}
+.hb u{display:block;height:8px;background:#e8e6df;border-radius:4px;overflow:hidden}.hb u i{display:block;height:100%;width:0;background:var(--accent);border-radius:4px;transition:width .8s var(--ease)}
+.hb.hot i{background:var(--attention)}.hb.hot span{color:var(--attention);font-weight:600}
+#datab.on .hb u i,.full .hb u i{width:var(--w)}
+.hist{display:flex;align-items:flex-end;gap:4px;height:112px}.hist div{flex:1;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center}
+.hist em{font:normal 9px var(--mono);color:var(--muted);margin-bottom:2px}.hist i{display:block;width:100%;max-width:26px;height:0;background:var(--accent);border-radius:3px 3px 0 0;transition:height .8s var(--ease)}
+#datab.on .hist i,.full .hist i{height:var(--h)}
+.hl{display:flex;gap:4px;margin-top:4px}.hl span{flex:1;text-align:center;font:9px var(--mono);color:var(--muted)}
+.qrow{display:grid;grid-template-columns:90px 1fr 48px;gap:10px;align-items:center;font-size:12px;margin-bottom:6px}
+.qrow code{font-family:var(--mono)}.qrow u{height:8px;background:#e8e6df;border-radius:4px;display:block}.qrow u i{display:block;height:100%;width:0;border-radius:4px;background:var(--accent);transition:width .8s var(--ease)}
+.qrow.lo u i{background:var(--attention)}.qrow.mid u i{background:var(--mid)}.qrow span{text-align:right;font:11px var(--mono);color:var(--muted)}.qrow.lo span{color:var(--attention);font-weight:600}
+#datab.on .qrow u i,.full .qrow u i{width:var(--w)}
+.gt{display:grid;gap:6px;font:12px var(--mono);align-items:center;margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}
+.gt .m2{color:var(--muted)}
+.pillw{font:600 11px var(--mono);padding:4px 10px;border-radius:12px;border:1px solid var(--attention);color:var(--attention);background:var(--attention-bg)}
+.cl{display:grid;grid-template-columns:1.1fr 40px 1.4fr;font-size:12px;border-top:1px solid var(--ink)}
+.cl b,.cl span{padding:8px 4px;border-bottom:1px solid var(--line)}.cl span.n{font-family:var(--mono)}.cl span.sem{color:var(--attention);font-weight:600}
+.fine{font-size:12px;color:var(--muted);line-height:1.5}
+.demo{font-size:11px;line-height:1.45;color:var(--muted);border:1px dashed var(--secondary);padding:8px 10px;border-radius:8px}
+#datab{opacity:.15;transform:translateY(24px);transition:all .7s var(--ease)}#datab.on,.full #datab{opacity:1;transform:none}
+.end{margin-top:56px;padding:28px 30px;border:1px solid var(--line);background:var(--paper);border-radius:12px;display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap}
+footer{border-top:1px solid var(--line);background:var(--paper)}
+footer .wrap{padding-top:26px;padding-bottom:26px;display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap}
+footer .b{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:700}footer .b i{font-style:normal;color:var(--accent)}footer .b span{font-size:12px;font-weight:400;color:var(--muted)}
+/* trail + about */
+#trail{position:fixed;top:56px;right:0;bottom:0;width:420px;max-width:100%;padding:18px 20px;background:var(--paper);border-left:1px solid var(--line);box-shadow:-12px 0 32px rgba(34,42,46,.12);z-index:40;display:flex;flex-direction:column;transform:translateX(110%);transition:transform .45s var(--ease)}
+#trail.open{transform:none}
+#trail .list{display:flex;flex-direction:column;gap:6px;overflow-y:auto;flex:1;padding-right:4px}
+.node{width:100%;display:flex;flex-direction:column;text-align:left;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:#fff;min-height:44px}
+.node.cur{border-color:var(--accent);background:#e7eef5}.node.sub{margin-left:26px;width:calc(100% - 26px)}
+.node small{display:flex;justify-content:space-between;gap:6px;font:10px var(--mono);letter-spacing:.06em;color:var(--muted)}.node span{font-size:14px;font-weight:600;line-height:1.3;margin-top:3px}
+.xb{width:36px;height:36px;border-radius:18px;border:1px solid var(--line);background:#fff;font-size:16px}
+#about{position:fixed;left:max(12px,calc((100vw - 1220px)/2));top:62px;width:min(1220px,calc(100vw - 24px));max-height:calc(100vh - 76px);overflow-y:auto;padding:18px 20px;background:var(--paper);border:1px solid var(--line);border-radius:12px;box-shadow:0 18px 48px rgba(34,42,46,.22);z-index:45;opacity:0;transform:translateY(-8px);pointer-events:none;transition:all .25s var(--ease)}
+.abg{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:26px;align-items:start}
+#about.open{opacity:1;transform:none;pointer-events:auto}
+#about .fw{border:1px solid var(--line);border-radius:8px;background:#fff;padding:8px}#about .fw svg{width:100%;height:auto;max-height:calc(100vh - 150px);display:block}
+#about .al{color:var(--accent);font-weight:600;font-size:12px;text-decoration:none;border-bottom:1px solid var(--secondary)}
+.tile.fwt{display:flex;align-items:center;gap:14px;padding:8px 18px 8px 12px;cursor:pointer}.tile.fwt span{display:block}.tile.fwt small{display:block}.tile.fwt .eb{font:10px var(--mono);letter-spacing:.1em;color:var(--muted)}.tile.fwt .tt{font:700 15px var(--sans);margin-top:2px}.tile.fwt .go{color:var(--accent);font-weight:600;margin-top:2px}
+#about dl{display:grid;grid-template-columns:110px 1fr;gap:4px 12px;margin:12px 0 0;font-size:12px;border-top:1px solid var(--ink);padding-top:8px}#about dt{font-weight:700;padding:3px 0}#about dd{margin:0;padding:3px 0;color:var(--muted)}
+#toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(20px);opacity:0;background:var(--ink);color:var(--paper);font-size:13px;padding:12px 18px;border-radius:10px;z-index:60;pointer-events:none;transition:all .3s var(--ease)}#toast.on{opacity:1;transform:translateX(-50%)}
+@media (max-width:700px){.seg svg{display:none}.brand span,#top .lg{display:none}.seg .sh{display:inline}.seg .lg{display:none}.seg button{padding:0 8px;font-size:11px}.pill{padding:0 12px}#top{gap:6px;padding:0 10px}#hero h1{font-size:36px}}
+@media (max-width:1000px){.pin .pin-only{display:block}.prail{display:contents}.pstage{top:112px;height:330px;z-index:5}.pb{min-height:380px;padding-left:12px}#hero h1{font-size:44px}#hero .panel{padding:28px 22px}.beat{grid-template-columns:1fr;gap:20px}.grid4,.grid2{grid-template-columns:1fr}.wrap{padding:0 18px}#now,.brand small{display:none}.seg button{padding:0 9px}#top{gap:8px;padding:0 12px}section.q.sub{margin-left:12px;padding-left:12px}.abg{grid-template-columns:1fr}.head h2,.dh h2{font-size:32px}.df{overflow-x:auto}}
+@media print{.pin-only{display:none!important}body.pin .flow-only{display:block!important}#top,#bar,#mtrail,#gp,#trail,#about,#jump,.tg{display:none!important}#hero{margin-top:0}.beat .tx,.beat .cd,#datab{opacity:1!important;transform:none!important}.m{transition:none!important}.m.ax,.m.ac{transform:scaleX(1)!important}.m.ay{transform:scaleY(1)!important}.m.af,.lab.af{opacity:1!important}.m.as{transform:rotate(var(--r)) scaleX(1)!important}.q.hid{display:block!important}.q.fold .rest{display:block!important}.split .y{width:var(--w)!important}.hb u i,.qrow u i{width:var(--w)!important}.hist i{height:var(--h)!important}}
+</style>
+<style>.__cwhr-sel{outline:1px solid hsl(40 70% 40%) !important;outline-offset:0;}html[data-cwhr-mode]:not(#__cwhr_),html[data-cwhr-mode] :not(#__cwhr_){cursor:url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'24'%20height%3D'24'%20viewBox%3D'0%200%2024%2024'%3E%3Cpath%20d%3D'M12%20.5h0A11.5%2011.5%200%200%201%2023.5%2012v0A11.5%2011.5%200%200%201%2012%2023.5H2.5a2%202%200%200%201-2-2V12A11.5%2011.5%200%200%201%2012%20.5Z'%20fill%3D'%23fff'%20stroke%3D'rgba(0%2C0%2C0%2C0.22)'%20stroke-width%3D'1'%2F%3E%3C%2Fsvg%3E") 1 23, url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACjklEQVR4AbRWS2gaURR9TGpiFTUEWpKQkA+EruqizWcRSBRT/G8KKpXiyo0ra1fVNiDFLmypFUo3iht/iO4Uay1FGwtFECl1p6KWLly4CGqrSMTY+wRFQ7WhGYd7Zu697845b+7M8B6BJh+UxcXFG3a7XeTxeHQAC+C12+1+ZLPZhHgMbp8FjLWxAkaj8U48Hg8lEomfIpEoLBaLLTKZTAd4LJFI3kD8HsZ+xGKxoMFgYI9T+JvAtUAg8FylUn3hcDj8ra0t6vLyMmKxWIhCofSAfZyDMRqXy+Wr1eqvPp/vKYjMAEZsRMDpdN6MRCKf+Xz+8cbGBm2kckIAtXShUGgKh8Mnfr9/Ybh0IKDT6a4vLS19EggE+wwGY7jmUj6TyUTQyv35+fmP0MbBexkISKVS+97e3u1LsU0oAo67Go3G1i/pCZjN5t3Nzc0H/zPzPlH/ip8EWvbQYrHs4hwWmN3e3n62traGfZy7MtbX12fYbPYTIKIQOzs7C6urq/cgINVWVlaO4EtjEXq9nken06mksgMZtJthtVp5xNzcHBsEIEWu0Wg0RKVS2USz2WTigFx6hPCkMTfRarXgB6WQzd/j63Q6bdK+nB7j0KnRaCCCIMpTE4D2oEql8m1qAvV6/VSr1U5PIJvN+qFjv6fyBIVC4ZfD4XgJAmekC9RqNZROp1+FQqESCCDSBWCVO1EoFC8wOQZpAnjm0Wj0O/xX94H4HNAzotvtNnreFU6lUgllMplAMpnclcvlp8NURC6Xi8BLGc5N9NvtNqpWq6hcLqN8Pn8OLUkAMe/g4EAOG4WzizcTJpPpA6zFIpfL9Ra2I45/IRgM2lKp1LtisXjs9XpvHR4eHimVythF4n78BwAA//8r8OPFAAAABklEQVQDAPCY8Oae0TJxAAAAAElFTkSuQmCC") 1 23, default !important;}html[data-cwhr-mode][data-cwhr-composing]:not(#__cwhr_),html[data-cwhr-mode][data-cwhr-composing] :not(#__cwhr_){cursor:default !important;}html[data-cwhr-aim]:not(#__cwhr_),html[data-cwhr-aim] :not(#__cwhr_){cursor:url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'24'%20height%3D'24'%20viewBox%3D'0%200%2024%2024'%3E%3Cpath%20d%3D'M12%20.5h0A11.5%2011.5%200%200%201%2023.5%2012v0A11.5%2011.5%200%200%201%2012%2023.5H2.5a2%202%200%200%201-2-2V12A11.5%2011.5%200%200%201%2012%20.5Z'%20fill%3D'%23fff'%20stroke%3D'rgba(0%2C0%2C0%2C0.22)'%20stroke-width%3D'1'%2F%3E%3C%2Fsvg%3E") 1 23, url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACjklEQVR4AbRWS2gaURR9TGpiFTUEWpKQkA+EruqizWcRSBRT/G8KKpXiyo0ra1fVNiDFLmypFUo3iht/iO4Uay1FGwtFECl1p6KWLly4CGqrSMTY+wRFQ7WhGYd7Zu697845b+7M8B6BJh+UxcXFG3a7XeTxeHQAC+C12+1+ZLPZhHgMbp8FjLWxAkaj8U48Hg8lEomfIpEoLBaLLTKZTAd4LJFI3kD8HsZ+xGKxoMFgYI9T+JvAtUAg8FylUn3hcDj8ra0t6vLyMmKxWIhCofSAfZyDMRqXy+Wr1eqvPp/vKYjMAEZsRMDpdN6MRCKf+Xz+8cbGBm2kckIAtXShUGgKh8Mnfr9/Ybh0IKDT6a4vLS19EggE+wwGY7jmUj6TyUTQyv35+fmP0MbBexkISKVS+97e3u1LsU0oAo67Go3G1i/pCZjN5t3Nzc0H/zPzPlH/ip8EWvbQYrHs4hwWmN3e3n62traGfZy7MtbX12fYbPYTIKIQOzs7C6urq/cgINVWVlaO4EtjEXq9nken06mksgMZtJthtVp5xNzcHBsEIEWu0Wg0RKVS2USz2WTigFx6hPCkMTfRarXgB6WQzd/j63Q6bdK+nB7j0KnRaCCCIMpTE4D2oEql8m1qAvV6/VSr1U5PIJvN+qFjv6fyBIVC4ZfD4XgJAmekC9RqNZROp1+FQqESCCDSBWCVO1EoFC8wOQZpAnjm0Wj0O/xX94H4HNAzotvtNnreFU6lUgllMplAMpnclcvlp8NURC6Xi8BLGc5N9NvtNqpWq6hcLqN8Pn8OLUkAMe/g4EAOG4WzizcTJpPpA6zFIpfL9Ra2I45/IRgM2lKp1LtisXjs9XpvHR4eHimVythF4n78BwAA//8r8OPFAAAABklEQVQDAPCY8Oae0TJxAAAAAElFTkSuQmCC") 1 23, default !important;}</style></head>
+<body id="artifacts-component-root-html" class="">
+<div id="app"></div>
+<div id="toast"></div>
+<script id="spec" type="application/json">{"meta": {"kicker": "NARRATIVE INQUIRY · NETFLIX ISP SPEED INDEX · OCT 2024 – SEP 2026", "title": "60 markets, 24 months of Netflix prime-time streaming speed", "lede": "Monthly country-level readings from the Netflix ISP Speed Index export, Oct 2024 – Sep 2026: 1,440 readings in 0.2 Mbps steps. A sizing estimate from the published market list, not an audit of any network.", "dataset": "Netflix-country-speed-rankings.csv", "author": "Sid Thakur", "year": 2026, "footer_note": "Data: Netflix ISP Speed Index country export, Oct 2024 – Sep 2026, as supplied. Sizing estimate from the published market list.", "page_file": "coinquiry-netflix-isp-speed-index.html"}, "stats": [{"v": "1,440", "l": "readings · 60 markets × 24 months"}, {"v": "352 · 24.4%", "l": "market-months below the monthly peer median"}], "summary": {"headline": "What is in the file", "lead": "One row per market per month: date, country, code and speed. The export holds 76 months and 61 markets; the window Oct 2024 – Sep 2026 keeps 24 months and 60 markets, 1,440 rows, with no gaps or duplicates. Six rows are below, then who is in the file, then how far to trust it.", "frame": {"note": "DATA FRAME · SIX OF 1,440 ROWS (OCT 2024) · 4 FILE COLUMNS + 1 DERIVED", "grain": "grain: market × month · key: Date + Country Code", "columns": ["Date", "Country", "Code", "Speed", "Gap vs median"], "rows": [["Oct 2024", "Singapore", "SG", "3.0", "0.0"], ["Oct 2024", "United States", "US", "3.0", "0.0"], ["Oct 2024", "Mexico", "MX", "3.0", "0.0"], ["Oct 2024", "Vietnam", "VN", "2.8", "-0.2"], ["Oct 2024", "Pakistan", "PK", "2.4", "-0.6"], ["Oct 2024", "Venezuela", "VE", "2.2", "-0.8"]], "cols": "88px minmax(0,1fr) 56px 90px 120px"}, "split": {"pct": 24.4, "yes": "352 below the peer median · 24.4%", "no": "1,088 at or above"}, "minis": [{"title": "Reading (Mbps)", "sub": "1,440 readings, 0.2 steps", "rows": [{"l": "2.2–2.6", "v": 68}, {"l": "2.8", "v": 132}, {"l": "3.0", "v": 528}, {"l": "3.2", "v": 571}, {"l": "3.4–3.6", "v": 141}]}, {"title": "Monthly peer median", "sub": "24 months", "rows": [{"l": "3.0 Mbps", "v": 11}, {"l": "3.2 Mbps", "v": 12}, {"l": "3.4 Mbps", "v": 1}]}, {"title": "Months below the median", "sub": "per market, of 24", "rows": [{"l": "24", "v": 8, "hot": true}, {"l": "20–22", "v": 4}, {"l": "10–19", "v": 1}, {"l": "1–9", "v": 12}, {"l": "0", "v": 35}]}], "hist": {"title": "Mean speed by market (Mbps)", "sub": "60 markets, 0.1-wide bins, lower edge shown", "bins": [{"l": "2.5", "v": 2}, {"l": "2.6", "v": 1}, {"l": "2.8", "v": 4}, {"l": "2.9", "v": 6}, {"l": "3.0", "v": 9}, {"l": "3.1", "v": 29}, {"l": "3.2", "v": 9}], "note": "Lowest: Venezuela 2.50, Pakistan 2.58; highest: Singapore 3.26"}, "quality": {"grade": "A", "blurb": "Grade follows the least complete column. All four columns are complete, so the file and every question grade A. Completeness is not coverage: the file lists 60 markets, not every country, and carries no audience weights.", "columns": [{"n": "Date", "p": 100}, {"n": "Country", "p": 100}, {"n": "Country Code", "p": 100}, {"n": "Speed", "p": 100}], "checks": [{"label": "Original", "complete": 100, "valid": 100, "unique": 100, "fresh": "n/a", "grade": "A"}, {"label": "Cleaned", "complete": 100, "valid": 100, "unique": 100, "fresh": "n/a", "grade": "A"}]}, "cleaning": {"rows": [{"a": "Header spacing", "n": 1, "t": "Space before \"Speed\" in the header row; parsed with skipinitialspace"}, {"a": "Window filter", "n": 3132, "t": "Rows outside Oct 2024 – Sep 2026 set aside, incl. Oct–Nov 2026"}, {"a": "Speed unit and grid", "n": 1440, "t": "No unit in the file; read as Mbps (Netflix convention, verify). All values sit on a 0.2 grid, held as integer tenths", "semantic": true}], "found_by": "Found by script (header, row counts, duplicates, grid check) and by review (unit and rounding, which a profiler does not flag)."}, "gaps": "No audience, population or ISP-level data, so gaps are not weighted by customers. No region column. Speeds are rounded to 0.2 Mbps and 23 to 48 markets share the median in any month. Oct–Nov 2026 are in the file but outside the window and unused. Brazil appears in the export only until May 2023.", "demo_note": "Sizing estimate from the published market list: it ranks where to look first, not why."}, "questions": [{"id": "Q1", "parent": null, "text": "Which markets show persistent prime-time streaming performance gaps, and where would you investigate first?", "scope": ["Date", "Country Code", "Speed"], "grade": "A", "answer": "Eight of 60 markets sit below the monthly peer median in all 24 months. Venezuela and Pakistan are 0.4 Mbps or more below it in every month, so they come first, then the Dominican Republic and Saudi Arabia.", "beats": [{"facet": "Answer", "head": "Eight markets trail every month; two trail deepest.", "text": "Venezuela and Pakistan were at least 0.4 Mbps under the peer median in all 24 months. The Dominican Republic was in 21 of 24, Saudi Arabia in 14. That is the order to investigate. South Africa, Kuwait, Trinidad and Tobago and Bolivia also trail every month, but mostly by a single 0.2 step.", "chips": [{"t": "n = 1,440 readings", "kind": "n"}, {"t": "8 markets below median 24 of 24", "kind": "s"}], "visual": {"kind": "chart", "type": "hbars", "title": "Months at least 0.4 Mbps below the peer median (of 24)", "caption": "Each month is compared with that month's median across all 60 markets.", "o": {"items": [{"l": "Venezuela", "v": 24, "vl": "24 of 24", "hot": true}, {"l": "Pakistan", "v": 24, "vl": "24 of 24", "hot": true}, {"l": "Dominican Rep.", "v": 21, "vl": "21 of 24", "c": "mid"}, {"l": "Saudi Arabia", "v": 14, "vl": "14 of 24", "c": "mid"}, {"l": "South Africa", "v": 6, "vl": "6 of 24"}, {"l": "Kuwait", "v": 4, "vl": "4 of 24"}, {"l": "Trinidad & Tobago", "v": 4, "vl": "4 of 24"}, {"l": "Bolivia", "v": 2, "vl": "2 of 24"}, {"l": "Vietnam", "v": 2, "vl": "2 of 24"}], "max": 24, "ticks": [0, 6, 12, 18, 24], "L": 150}}}, {"facet": "Evidence", "head": "Against its own month, the gap never closes.", "text": "Raw speeds move together: the peer median swings between 3.0 and 3.4 Mbps. So each reading is divided by its month's median. Venezuela ranged 73.3% to 87.5% of it, Pakistan 80.0% to 87.5%, the Dominican Republic 80.0% to 93.3%, Saudi Arabia 86.7% to 93.8%. None reached 100%.", "chips": [{"t": "tide removed by dividing by the monthly median", "kind": "n"}, {"t": "100% = peer median", "kind": "n"}], "visual": {"kind": "chart", "type": "lines", "title": "Speed as % of that month's peer median", "caption": "Only the four deepest markets are drawn. Labels at the right are September 2026.", "o": {"xl": ["Oct 24", "", "", "Jan 25", "", "", "Apr 25", "", "", "Jul 25", "", "", "Oct 25", "", "", "Jan 26", "", "", "Apr 26", "", "", "Jul 26", "", ""], "min": 70, "max": 105, "ticks": [70, 80, 90, 100], "series": [{"name": "Peer median", "v": [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0], "c": "sec", "dash": true, "dy": -4}, {"name": "Saudi A.", "v": [86.7, 87.5, 87.5, 87.5, 87.5, 87.5, 87.5, 87.5, 87.5, 87.5, 93.3, 93.3, 87.5, 87.5, 88.2, 93.8, 93.3, 93.3, 93.3, 93.3, 86.7, 93.3, 93.3, 93.3], "c": "mid", "dy": 8}, {"name": "Dominican R.", "v": [80.0, 81.2, 81.2, 81.2, 81.2, 87.5, 81.2, 81.2, 81.2, 87.5, 86.7, 86.7, 87.5, 87.5, 88.2, 87.5, 86.7, 93.3, 86.7, 86.7, 86.7, 86.7, 93.3, 93.3], "c": "ink", "dy": -8}, {"name": "Pakistan", "v": [80.0, 81.2, 81.2, 81.2, 81.2, 87.5, 81.2, 81.2, 81.2, 81.2, 80.0, 86.7, 81.2, 81.2, 82.4, 81.2, 86.7, 86.7, 86.7, 86.7, 80.0, 80.0, 86.7, 86.7], "hot": true, "dy": 8}, {"name": "Venezuela", "v": [73.3, 75.0, 75.0, 75.0, 75.0, 75.0, 75.0, 75.0, 75.0, 81.2, 80.0, 80.0, 81.2, 81.2, 82.4, 87.5, 86.7, 86.7, 86.7, 86.7, 80.0, 80.0, 86.7, 86.7], "c": "ink", "dy": -8}]}}}, {"facet": "Context", "head": "12 of 60 markets produce 79.0% of the below-median months.", "text": "Across 1,440 market-months, 352 (24.4%) sit below the peer median, 59.4% at it and 16.2% above, never more than 0.2 above. By hand-added region the 12 are 6 Latin America and Caribbean, 3 Middle East and South Asia, 2 Southeast Asia and 1 Africa; none is in North America, Europe, East Asia or Oceania.", "chips": [{"t": "regions added by hand, not in the file: verify", "kind": "x"}, {"t": "unit read as Mbps: verify", "kind": "x"}, {"t": "352 below-median market-months", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "Share of all below-median market-months (%)", "caption": "Total 352 market-months. Groups by months below the median.", "o": {"items": [{"l": "8 markets · 24 of 24", "v": 54.5, "vl": "54.5%", "hot": true}, {"l": "4 markets · 20–22", "v": 24.4, "vl": "24.4%", "c": "mid"}, {"l": "Vietnam · 15", "v": 4.3, "vl": "4.3%", "c": "sec"}, {"l": "47 other markets", "v": 16.8, "vl": "16.8%", "c": "sec"}], "max": 60, "ticks": [0, 20, 40, 60], "L": 140}}}, {"facet": "Anomalies & outliers", "head": "One dip, and a ceiling that makes the gap one-sided.", "text": "Vietnam's December 2024 reading, 2.6 Mbps against a 3.2 median, is the only single month 0.4 or more below a market's own typical gap. Venezuela's 2.2 in October 2024 is the lowest reading in the window. And the top is compressed: no market is ever more than 0.2 above the median, so only the bottom of the table has room to separate.", "chips": [{"t": "Vietnam Dec 2024: one-month dip", "kind": "s"}, {"t": "max gap above median: +0.2", "kind": "n"}], "visual": {"kind": "chart", "type": "box", "title": "Gap to the peer median, Mbps (box = middle half)", "caption": "Pooled monthly gaps. Rust dot marks the one outlier month.", "o": {"min": -0.9, "max": 0.3, "ticks": [-0.8, -0.6, -0.4, -0.2, 0, 0.2], "items": [{"l": "Venezuela", "q": [-0.8, -0.8, -0.6, -0.4, -0.4]}, {"l": "Pakistan", "q": [-0.6, -0.6, -0.6, -0.4, -0.4]}, {"l": "Dominican Rep.", "q": [-0.6, -0.6, -0.4, -0.4, -0.2]}, {"l": "Saudi Arabia", "q": [-0.4, -0.4, -0.4, -0.2, -0.2]}, {"l": "ZA · KW · TT · BO", "q": [-0.4, -0.2, -0.2, -0.2, -0.2]}, {"l": "Vietnam", "q": [-0.6, -0.2, -0.2, 0.0, 0.0], "marks": [{"v": -0.6, "t": "Dec 2024", "left": true}]}, {"l": "Other 51 markets", "q": [-0.2, 0.0, 0.0, 0.0, 0.2]}]}}}, {"facet": "Uncertainty & data issues", "head": "Readings are coarse and months are not independent.", "text": "Speeds are rounded to 0.2 Mbps, so a gap is a whole step. 23 to 48 markets share the median in any month. Intervals show what 24 months can say: Venezuela and Pakistan's 24 of 24 gives 86–100%, Saudi Arabia's 14 of 24 gives 39–76%. Months run in sequence, so true intervals are wider. Oct–Nov 2026 are in the file but outside your window and unused.", "chips": [{"t": "header space repaired", "kind": "d"}, {"t": "2 later months excluded", "kind": "d"}, {"t": "Wilson 95%, n = 24", "kind": "n"}], "visual": {"kind": "chart", "type": "range", "title": "Share of months at least 0.4 Mbps below the peer median", "caption": "Dots = observed share; line = 95% Wilson interval; n = 24 months each.", "o": {"min": 0, "max": 100, "items": [{"l": "Venezuela · Pakistan", "k": 24, "n": 24, "hot": true}, {"l": "Dominican Rep.", "k": 21, "n": 24}, {"l": "Saudi Arabia", "k": 14, "n": 24}, {"l": "South Africa", "k": 6, "n": 24}, {"l": "Kuwait · Trinidad & T.", "k": 4, "n": 24}]}}}, {"facet": "Counterfactual", "head": "If the two deepest markets sat one step under the median.", "text": "Conditional arithmetic, not a forecast or a causal claim. Panel-wide shortfall is 100.8 Mbps-months. If Venezuela and Pakistan were never more than 0.2 below the median, their combined shortfall would fall from 27.6 to 18.0, removing 9.6 Mbps-months, 9.5% of the panel total.", "chips": [{"t": "hatched = hypothetical", "kind": "n"}, {"t": "not a causal claim", "kind": "n"}], "visual": {"kind": "chart", "type": "vbars", "title": "Venezuela + Pakistan shortfall, Mbps-months", "caption": "Hatched bar is hypothetical.", "o": {"max": 30, "ticks": [0, 10, 20, 30], "items": [{"l": "Observed", "v": 27.6}, {"l": "Capped at 0.2 below median", "v": 18.0, "hatch": true}]}}}, {"facet": "Challenge", "head": "Where the answer could be wrong.", "text": "The shortlist is a screen on one index. These are the limits it cannot see past.", "chips": [{"t": "Reflection · from the framework", "kind": "x"}], "visual": {"kind": "notes", "title": "THE CHALLENGE", "items": ["Objection: the peer median is global. A market can trail it for structural reasons, so the gap says where to look, not who is underperforming against comparable markets.", "Rests on: the index measuring delivered Netflix streams the same way everywhere. Device mix and bitrate ceilings can move it as well as the network (external: verify).", "Would overturn it: ISP-level or like-for-like peer data showing these markets match their peers, or unrounded speeds showing the 0.2 steps hide gaps near zero."]}}, {"facet": "What this changes", "head": "Start with Venezuela and Pakistan.", "text": "Three numbers to carry into the next conversation.", "chips": [], "visual": {"kind": "take", "tiles": [{"v": "VE · PK", "l": "at least 0.4 Mbps under the peer median in all 24 months: investigate first"}, {"v": "79%", "l": "of below-median market-months come from 12 of 60 markets"}, {"v": "9.6", "l": "Mbps-months at stake if VE and PK reached one step under the median (9.5% of the panel)"}]}}], "open": ["The file has no audience or population weights, so priority here is by gap, not by customers affected.", "Region peers, ISP-level splits and the cause of any gap are outside this file."]}, {"id": "Q1.1", "parent": "Q1", "text": "Which markets consistently trail their peers?", "scope": ["Date", "Country Code", "Speed"], "grade": "A", "answer": "Twelve markets were below the peer median in at least 20 of 24 months, in both halves of the window. Vietnam (15 of 24) is fading.", "beats": [{"facet": "Answer", "head": "Twelve markets trail in 20 or more months.", "text": "Eight were below the median in all 24 months, Honduras, Indonesia and the Philippines in 22, Jamaica in 20. There is a clean break after 20: the next market, Vietnam, is at 15, then Greece and Guatemala at 9. I call the twelve above the break persistent.", "chips": [{"t": "persistent = 20+ of 24", "kind": "n"}, {"t": "60 markets", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "Months below the peer median (of 24)", "caption": "Dashed line marks the persistence cut-off at 20 months.", "o": {"items": [{"l": "Venezuela", "v": 24, "hot": true}, {"l": "Pakistan", "v": 24, "hot": true}, {"l": "Dominican Rep.", "v": 24, "hot": true}, {"l": "Saudi Arabia", "v": 24, "hot": true}, {"l": "South Africa", "v": 24, "hot": true}, {"l": "Kuwait", "v": 24, "hot": true}, {"l": "Trinidad & Tobago", "v": 24, "hot": true}, {"l": "Bolivia", "v": 24, "hot": true}, {"l": "Vietnam", "v": 15, "c": "sec"}, {"l": "Honduras", "v": 22, "c": "mid"}, {"l": "Indonesia", "v": 22, "c": "mid"}, {"l": "Philippines", "v": 22, "c": "mid"}, {"l": "Jamaica", "v": 20, "c": "mid"}], "max": 24, "ticks": [0, 6, 12, 18, 24], "ref": {"v": 20, "t": "20 = cut-off"}, "L": 130}}}, {"facet": "Evidence", "head": "The pattern holds in both halves.", "text": "Splitting at September 2025, the eight every-month markets are below the median in all 12 months of each half. Honduras, Indonesia and the Philippines drop from 12 to 10, Jamaica from 11 to 9. Vietnam falls from 10 to 5, the only market where the second half looks different.", "chips": [{"t": "halves: Oct 24–Sep 25 and Oct 25–Sep 26", "kind": "n"}], "visual": {"kind": "chart", "type": "pairs", "title": "Months below the peer median in each half (of 12)", "caption": "Rows group markets with identical counts.", "o": {"la": "Oct 24–Sep 25", "lb": "Oct 25–Sep 26", "max": 12, "ticks": [0, 4, 8, 12], "L": 150, "rows": [{"l": "8 markets · 24 of 24", "a": 12, "b": 12}, {"l": "HN · ID · PH · 22 of 24", "a": 12, "b": 10}, {"l": "Jamaica · 20 of 24", "a": 11, "b": 9}, {"l": "Vietnam · 15 of 24", "a": 10, "b": 5, "hotB": true}]}}}, {"facet": "Context", "head": "Mostly Latin America and the Caribbean, none in the rich-market core.", "text": "The persistent twelve average 2.76 Mbps (every-month eight) and 2.94 (the near-permanent four), against 3.15 for the other 47. Regions are not in the file; by hand, six are Latin America and the Caribbean, three Middle East and South Asia, two Southeast Asia and one Africa.", "chips": [{"t": "regions added by hand: verify", "kind": "x"}, {"t": "mean peer median 3.12 Mbps", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "Mean shortfall below the peer median (Mbps)", "caption": "Positive bars are below the median; the 47 others sit slightly above it.", "o": {"items": [{"l": "8 · every month", "v": 0.36, "vl": "0.36", "hot": true}, {"l": "4 · 20–22 months", "v": 0.18, "vl": "0.18", "c": "mid"}, {"l": "Vietnam · 15", "v": 0.15, "vl": "0.15", "c": "sec"}, {"l": "47 other markets", "v": 0, "vl": "+0.03 above", "c": "sec"}], "max": 0.5, "ticks": [0, 0.1, 0.2, 0.3, 0.4, 0.5], "L": 130}}}, {"facet": "Anomalies & outliers", "head": "Vietnam is the exception, and it is fading.", "text": "Vietnam was below the median in 15 months: 6 of the first six, then 4, 3 and 2 in each later six-month block. Since January 2026 it has sat at the median in 7 of 9 months. Greece and Guatemala (9 months each) and Peru, Poland, Turkey and Chile (6 to 8) read as occasional, mostly early in the window.", "chips": [{"t": "Vietnam: persistent in 2024-25, not now", "kind": "s"}], "visual": {"kind": "chart", "type": "vbars", "title": "Vietnam: months below the median per six-month block (of 6)", "caption": "Blocks: Oct 24–Mar 25, Apr–Sep 25, Oct 25–Mar 26, Apr–Sep 26.", "o": {"max": 6, "ticks": [0, 2, 4, 6], "items": [{"l": "Oct 24–Mar 25", "v": 6, "hot": true}, {"l": "Apr–Sep 25", "v": 4}, {"l": "Oct 25–Mar 26", "v": 3}, {"l": "Apr–Sep 26", "v": 2}]}}}, {"facet": "Uncertainty & data issues", "head": "A place on the list is firmer at 24 months than at 20.", "text": "Jamaica's 20 of 24 has a 95% Wilson interval of 64–93%, Honduras at 22 of 24 is 74–98%, Vietnam at 15 is 43–79%. Greece at 9 is 21–57%. The intervals overlap across the cut-off, and months are serial, so the cut at 20 is a convenience, not a boundary.", "chips": [{"t": "Wilson 95%, n = 24", "kind": "n"}, {"t": "months are serial: intervals understate", "kind": "d"}], "visual": {"kind": "chart", "type": "range", "title": "Share of months below the peer median", "caption": "Markets around the persistence cut-off.", "o": {"min": 0, "max": 100, "items": [{"l": "Venezuela (24)", "k": 24, "n": 24, "hot": true}, {"l": "Honduras (22)", "k": 22, "n": 24}, {"l": "Jamaica (20)", "k": 20, "n": 24}, {"l": "Vietnam (15)", "k": 15, "n": 24}, {"l": "Greece (9)", "k": 9, "n": 24}]}}}, {"facet": "Counterfactual", "head": "If the cut-off sat somewhere else.", "text": "Conditional arithmetic on the same readings. A strict cut-off of 24 of 24 gives 8 markets; the 20-month cut gives 12; a looser 15 adds Vietnam (13); 9 adds Greece and Guatemala (15). The list is stable between 20 and 24, then grows slowly.", "chips": [{"t": "hatched = other cut-offs", "kind": "n"}], "visual": {"kind": "chart", "type": "vbars", "title": "Markets on the list at different cut-offs", "caption": "Hatched bars are hypothetical cut-offs; no causal claim.", "o": {"max": 16, "ticks": [0, 4, 8, 12, 16], "items": [{"l": "24 of 24", "v": 8, "hatch": true}, {"l": "20 of 24 (used)", "v": 12}, {"l": "15 of 24", "v": 13, "hatch": true}, {"l": "9 of 24", "v": 15, "hatch": true}]}}}, {"facet": "Challenge", "head": "Where the answer could be wrong.", "text": "Consistency is easy to read as severity. These are the limits.", "chips": [{"t": "Reflection · from the framework", "kind": "x"}], "visual": {"kind": "notes", "title": "THE CHALLENGE", "items": ["Objection: 8 of the 12 are 0.4 or more below the median in 6 or fewer months. Consistent, but possibly shallow: a market whose true speed is a hair under the median would show one rounded step below every month.", "Rests on: the 0.2 steps being real differences rather than rounding at a boundary.", "Would overturn it: unrounded speeds showing gaps under 0.05 Mbps for those markets."]}}, {"facet": "What this changes", "head": "A persistent list of twelve, with a shallow tail.", "text": "Three numbers to carry forward.", "chips": [], "visual": {"kind": "take", "tiles": [{"v": "12", "l": "markets below the peer median in 20 or more of 24 months"}, {"v": "8 of 12", "l": "are 0.4+ below in 6 or fewer months: consistent but shallow"}, {"v": "10 → 5", "l": "Vietnam's months below the median, first half vs second"}]}}], "open": ["Does a like-for-like peer group, rather than the global median, change who counts as trailing?", "Which of the eight shallow trailers have a true gap larger than one rounded step?"]}, {"id": "Q1.2", "parent": "Q1", "text": "Which apparent improvements persist across months?", "scope": ["Date", "Country Code", "Speed"], "grade": "A", "answer": "Few do. Of 49 market-specific improvements that could be tested, 10 (20%) held three more months, and 8 of those 10 were one July 2025 step. Venezuela, the Dominican Republic and Kuwait are the trailing markets with a lasting gain.", "beats": [{"facet": "Answer", "head": "One in five improvements held, and most of those were one month.", "text": "An improvement is a reading 0.2 Mbps or more above the market's own prior three-month median, with its gap to the peer median also rising. It is held if the gap stays above the old level for three more months. 10 of 49 held, 8 of them in July 2025. Without that month, 2 of 41.", "chips": [{"t": "10 of 49 held", "kind": "s"}, {"t": "tide excluded", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "Improvements that held three more months (%)", "caption": "Share of testable market-specific improvements.", "o": {"items": [{"l": "All testable (49)", "v": 20.4, "vl": "10 of 49 · 20.4%", "hot": true}, {"l": "The 12 persistent (6)", "v": 50.0, "vl": "3 of 6 · 50.0%", "c": "mid"}, {"l": "Other markets (43)", "v": 16.3, "vl": "7 of 43 · 16.3%", "c": "sec"}, {"l": "All but July 2025 (41)", "v": 4.9, "vl": "2 of 41 · 4.9%", "c": "sec"}], "max": 100, "ticks": [0, 25, 50, 75, 100], "L": 150}}}, {"facet": "Evidence", "head": "Improvements arrive in bursts, and bursts rarely stick.", "text": "Five months hold 80 of the 83 market-specific improvements. March 2025 had 23 and kept 1 at three months; October 2025 had 6, all still up a month later, none at three; November 2025 had 10 and none held. July 2025 had 8, and all 8 held.", "chips": [{"t": "burst = 6+ improvements in one month", "kind": "n"}], "visual": {"kind": "chart", "type": "pairs", "title": "Improvements in each burst month and how many held 3 months", "caption": "August 2026 is not yet testable (see anomalies).", "o": {"la": "stepped up", "lb": "held 3 months", "max": 25, "ticks": [0, 10, 20], "L": 120, "rows": [{"l": "Mar 2025", "a": 23, "b": 1}, {"l": "Jul 2025", "a": 8, "b": 8}, {"l": "Oct 2025", "a": 6, "b": 0, "hotB": true}, {"l": "Nov 2025", "a": 10, "b": 0, "hotB": true}]}}}, {"facet": "Context", "head": "Almost a third of raw gains are just the tide.", "text": "A raw step-up is a reading 0.2 or more above a market's prior three-month median: 119 in the window. 36 (30%) came while the peer median rose too, so the market gained nothing against peers. The median moved in only 6 of 23 monthly steps (3 up, 3 down), so the tide is a handful of months.", "chips": [{"t": "119 raw step-ups", "kind": "n"}, {"t": "tide = peer median also up", "kind": "n"}], "visual": {"kind": "chart", "type": "hbars", "title": "From raw step-ups to improvements that held", "caption": "Funnel. Each bar is a subset of the one above.", "o": {"items": [{"l": "Raw step-ups", "v": 119, "c": "sec"}, {"l": "Market-specific", "v": 83, "c": "mid"}, {"l": "With 3 months after", "v": 49, "c": "mid"}, {"l": "Held 3 months", "v": 10, "hot": true}], "max": 120, "ticks": [0, 40, 80, 120], "L": 130}}}, {"facet": "Anomalies & outliers", "head": "August 2026 is a burst that cannot be judged yet.", "text": "In August 2026, 33 markets stepped up at once with the peer median flat at 3.0; 29 were still above their old level in September. 7 of them are trailing markets (Dominican Republic, Honduras, Indonesia, Pakistan, Trinidad and Tobago, Venezuela, South Africa). Earlier bursts show one month proves little: October 2025's six all held a month and none held three.", "chips": [{"t": "33 markets in one month: too early", "kind": "s"}, {"t": "only 1 month of follow-up", "kind": "d"}], "visual": {"kind": "chart", "type": "vbars", "title": "Market-specific improvements by month (count)", "caption": "Months with 6 or more. August 2026 has too little follow-up to test.", "o": {"max": 35, "ticks": [0, 10, 20, 30], "items": [{"l": "Mar 2025", "v": 23}, {"l": "Jul 2025", "v": 8}, {"l": "Oct 2025", "v": 6}, {"l": "Nov 2025", "v": 10}, {"l": "Aug 2026", "v": 33, "hot": true}]}}}, {"facet": "Uncertainty & data issues", "head": "Ten held events, but about three independent ones.", "text": "Eight of the 10 held improvements share one month, so independent evidence is closer to three: July 2025, Vietnam in February 2025, Uruguay in March 2025. Wilson intervals: 10 of 49 is 12–34%; the persistent twelve at 3 of 6 is 19–81%, too few to rank. Vietnam's 20-month hold is a return from a one-month dip, not a gain.", "chips": [{"t": "Wilson 95%", "kind": "n"}, {"t": "Vietnam: recovery, not gain", "kind": "d"}], "visual": {"kind": "chart", "type": "range", "title": "Share of improvements that held 3 months", "caption": "Dots = observed share; line = 95% Wilson interval.", "o": {"min": 0, "max": 100, "items": [{"l": "All testable", "k": 10, "n": 49, "hot": true}, {"l": "The 12 persistent", "k": 3, "n": 6}, {"l": "Other markets", "k": 7, "n": 43}, {"l": "All but July 2025", "k": 2, "n": 41}]}}}, {"facet": "Counterfactual", "head": "If the July 2025 step had not happened.", "text": "Conditional arithmetic. Venezuela, the Dominican Republic and Kuwait each rose one step in July 2025 and have kept it for 15 months. Had they stayed at their old gaps (0.8, 0.6 and 0.4 below), their shortfall since would be 27.0 Mbps-months instead of the observed 16.0. This is arithmetic on the readings, not a claim about what caused the step.", "chips": [{"t": "hatched = hypothetical", "kind": "n"}], "visual": {"kind": "chart", "type": "vbars", "title": "VE + DO + KW shortfall since July 2025, Mbps-months", "caption": "Hatched bar is hypothetical.", "o": {"max": 30, "ticks": [0, 10, 20, 30], "items": [{"l": "Observed", "v": 16.0}, {"l": "At pre-July gaps", "v": 27.0, "hatch": true}]}}}, {"facet": "Challenge", "head": "Where the answer could be wrong.", "text": "A lasting gain and a lasting cause are different things.", "chips": [{"t": "Reflection · from the framework", "kind": "x"}], "visual": {"kind": "notes", "title": "THE CHALLENGE", "items": ["Objection: 8 markets at both ends of the table stepped up together in July 2025 while the median held at 3.2. That looks like a shared cause such as a measurement change, not 8 separate network upgrades.", "Rests on: the export carrying no revisions or method notes, which this file cannot show.", "Would overturn it: a documented measurement change in July 2025, or ISP-level data tying the steps to specific networks."]}}, {"facet": "What this changes", "head": "Do not read the latest uptick as an all-clear.", "text": "Three numbers to carry forward.", "chips": [], "visual": {"kind": "take", "tiles": [{"v": "10 of 49", "l": "market-specific improvements held three more months"}, {"v": "8 of 10", "l": "held improvements are the single July 2025 step"}, {"v": "33", "l": "markets stepped up in Aug 2026; too early to call"}]}}], "open": ["What changed in July 2025 for the eight markets that stepped up and held?", "Will the August 2026 step-ups hold? Only Oct–Nov 2026, outside this window, can say."]}, {"id": "Q1.3", "parent": "Q1", "text": "Does the shortlist change when ranked by persistence instead of the latest reading?", "scope": ["Date", "Country Code", "Speed"], "grade": "A", "answer": "At the top, no; below it, yes. Venezuela and Pakistan lead either way, but September 2026 alone ties ten markets at 2.8 and swaps Vietnam in for the Philippines. In rolling tests, a 12-month persistence ranking found 7.7 of the next six months' worst eight, against 6.3 for the latest reading.", "beats": [{"facet": "Answer", "head": "Same top two, a different middle.", "text": "Venezuela and Pakistan read 2.6 Mbps in September 2026 and also lead on persistence. Third place is where it splits: ten markets tie at 2.8, among them Vietnam, which was below the median in only 15 months, while the Philippines (22 months) reads 3.0 and drops out. The bars are persistence; labels give the September reading.", "chips": [{"t": "Sep 2026 reading in the label", "kind": "n"}, {"t": "rust = list disagrees", "kind": "s"}], "visual": {"kind": "chart", "type": "hbars", "title": "Mean shortfall below the peer median, Oct 24–Sep 26 (Mbps)", "caption": "Ordered by persistence. Label shows the September 2026 reading.", "o": {"items": [{"l": "Venezuela · 2.6", "v": 0.62, "vl": "0.62"}, {"l": "Pakistan · 2.6", "v": 0.53, "vl": "0.53"}, {"l": "Dominican Rep. · 2.8", "v": 0.44, "vl": "0.44", "c": "mid"}, {"l": "Saudi Arabia · 2.8", "v": 0.32, "vl": "0.32", "c": "mid"}, {"l": "South Africa · 2.8", "v": 0.25, "vl": "0.25"}, {"l": "Kuwait · 2.8", "v": 0.23, "vl": "0.23"}, {"l": "Trinidad & Tobago · 2.8", "v": 0.23, "vl": "0.23"}, {"l": "Bolivia · 2.8", "v": 0.22, "vl": "0.22"}, {"l": "Honduras · 2.8", "v": 0.18, "vl": "0.18"}, {"l": "Indonesia · 2.8", "v": 0.18, "vl": "0.18"}, {"l": "Philippines · 3.0", "v": 0.18, "vl": "0.18", "hot": true}, {"l": "Jamaica · 2.8", "v": 0.17, "vl": "0.17"}, {"l": "Vietnam · 2.8", "v": 0.15, "vl": "0.15", "hot": true}], "max": 0.7, "ticks": [0, 0.2, 0.4, 0.6], "L": 150}}}, {"facet": "Evidence", "head": "Persistence picks the next worst markets more often.", "text": "At seven rolling origins (September 2025 to March 2026), each method ranked the 60 markets and was scored against the eight worst over the following six months. Ranking on the prior 12 months' months-below-median averaged 7.7 of 8. The single latest reading averaged 6.3, ties broken at random.", "chips": [{"t": "hits out of 8, 2,000 random tie-breaks", "kind": "n"}, {"t": "origins overlap", "kind": "d"}], "visual": {"kind": "chart", "type": "pairs", "title": "Worst-8 markets found, by origin (of 8)", "caption": "Persistence = prior 12 months; latest = that month's reading.", "o": {"la": "12-month persistence", "lb": "latest reading", "max": 8, "ticks": [0, 4, 8], "L": 110, "rows": [{"l": "Sep 2025", "a": 7.3, "b": 6.1}, {"l": "Oct 2025", "a": 7.3, "b": 5.6}, {"l": "Nov 2025", "a": 7.2, "b": 6.0}, {"l": "Dec 2025", "a": 8.0, "b": 6.4}, {"l": "Jan 2026", "a": 8.0, "b": 6.1}, {"l": "Feb 2026", "a": 8.0, "b": 5.8}, {"l": "Mar 2026", "a": 8.0, "b": 8.0}]}}}, {"facet": "Context", "head": "A single month cannot choose among ties.", "text": "Speeds sit on a 0.2 grid. In September 2026 the readings were 2.6 (2 markets), 2.8 (10), 3.0 (26) and 3.2 (22). A latest-reading list is just everyone under that month's median: it ran from 8 to 23 markets over the window, median 13.5. The two rankings agree across all 60 (Spearman 0.93 with mean gap); they differ at the bottom.", "chips": [{"t": "Sep 2026 bottom list = 12 markets", "kind": "n"}, {"t": "Spearman across all 60", "kind": "n"}], "visual": {"kind": "chart", "type": "vbars", "title": "Markets by September 2026 reading (Mbps)", "caption": "The 2.8 bar is the tie a single month cannot break.", "o": {"max": 30, "ticks": [0, 10, 20, 30], "items": [{"l": "2.6", "v": 2}, {"l": "2.8", "v": 10, "hot": true}, {"l": "3.0", "v": 26}, {"l": "3.2", "v": 22}]}}}, {"facet": "Anomalies & outliers", "head": "One swap: Vietnam in, the Philippines out.", "text": "The September bottom set holds the eight every-month markets plus Honduras, Indonesia, Jamaica and Vietnam. The persistence list of twelve swaps Vietnam for the Philippines, which was below the median in 22 months and 5 of the last six. Vietnam is below in 2 of the last six.", "chips": [{"t": "VN in latest list, not persistent", "kind": "s"}, {"t": "PH persistent, not in latest list", "kind": "s"}], "visual": {"kind": "chart", "type": "pairs", "title": "Share of months below the peer median (%)", "caption": "All 24 months vs the last six.", "o": {"la": "all 24 months", "lb": "last 6 months", "max": 100, "ticks": [0, 50, 100], "unit": "%", "L": 110, "rows": [{"l": "Vietnam", "a": 62.5, "b": 33.3, "hotA": true}, {"l": "Philippines", "a": 91.7, "b": 83.3, "hotA": true}, {"l": "Honduras", "a": 91.7, "b": 83.3}, {"l": "Jamaica", "a": 83.3, "b": 100.0}]}}}, {"facet": "Uncertainty & data issues", "head": "Seven overlapping tests are a sanity check, not a proof.", "text": "The 24-month window allows only seven origins, which share most of their data, and the persistent eight stayed persistent, which makes history easy to use. A three-month average, the middle option, averaged 6.8. Treat the gap of 1.4 markets as direction, not a measured effect size.", "chips": [{"t": "7 overlapping origins", "kind": "d"}, {"t": "stable regime favours persistence", "kind": "d"}], "visual": {"kind": "chart", "type": "hbars", "title": "Average worst-8 markets found across the seven origins (of 8)", "caption": "Same tests as the evidence chart, averaged.", "o": {"items": [{"l": "12-month persistence", "v": 7.7, "hot": true}, {"l": "3-month average", "v": 6.8, "c": "mid"}, {"l": "Latest reading", "v": 6.3, "c": "sec"}], "max": 8, "ticks": [0, 2, 4, 6, 8], "L": 140}}}, {"facet": "Counterfactual", "head": "If you chased the September bottom twelve instead.", "text": "Conditional arithmetic. The persistence list of twelve covers 278 of the 352 below-median market-months (79.0%). The September bottom set of twelve covers 271 (77.0%). Coverage barely moves; what the latest list lacks is an order inside the ten-way tie and a flag for who is only visiting.", "chips": [{"t": "hatched = hypothetical", "kind": "n"}], "visual": {"kind": "chart", "type": "vbars", "title": "Share of below-median market-months covered by a 12-market list (%)", "caption": "Hatched bar is hypothetical.", "o": {"max": 100, "ticks": [0, 25, 50, 75, 100], "unit": "%", "items": [{"l": "Persistence list", "v": 79.0, "vl": "79.0%"}, {"l": "Sep 2026 bottom 12", "v": 77.0, "vl": "77.0%", "hatch": true}]}}}, {"facet": "Challenge", "head": "Where the answer could be wrong.", "text": "Persistence rewards stability. These are the limits.", "chips": [{"t": "Reflection · from the framework", "kind": "x"}], "visual": {"kind": "notes", "title": "THE CHALLENGE", "items": ["Objection: a persistence ranking lags a market that is genuinely improving. Venezuela rose a step in July 2025, yet history still ranks it first.", "Rests on: the next months resembling the last. In this window the worst eight barely changed, so the test favours history.", "Would overturn it: a window with regime changes, where the latest reading or a three-month average outperforms the 12-month ranking."]}}, {"facet": "What this changes", "head": "Use persistence to order the list, the latest reading to watch it.", "text": "Three numbers to carry forward.", "chips": [], "visual": {"kind": "take", "tiles": [{"v": "7.7 vs 6.3", "l": "of the next worst eight found by 12-month persistence vs the latest reading"}, {"v": "10", "l": "markets tied at 2.8 in September 2026"}, {"v": "VN ↔ PH", "l": "the one swap between the two lists of twelve"}]}}], "open": ["Does a six-month or three-month persistence window do as well on longer data?", "How do the lists compare once Oct–Nov 2026, outside this window, are scored forward?"]}]}</script>
+<script>
+(function(){
+'use strict';
+var SPEC=JSON.parse(document.getElementById('spec').textContent);
+var HERO='',LOGO='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 54 34" aria-hidden="true"><g fill="none" stroke-width="2.8"><circle cx="19" cy="17" r="14" stroke="#416f99"/><circle cx="35" cy="17" r="14" stroke="#a34828"/></g><circle cx="27" cy="17" r="2.7" fill="#222a2e"/></svg>',FW='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1110"  role="img" aria-labelledby="title desc">   <title id="title">CoInquiry — A Framework for Collaborative Human-Agent Inquiry</title>   <desc id="desc">CoInquiry — A Framework for Collaborative Human-Agent Inquiry. Purpose, the question, connects seven practices: analysis to investigate, veracity to validate, clarity to encode visually, context to interpret, narrative to communicate, counterfactuals to explore alternatives, and reflection to challenge.</desc>   <rect width="1200" height="1110" rx="32" fill="#faf9f4"/>   <g fill="none" stroke="#416f99" stroke-width="0.8" opacity="0.04"><ellipse cx="1080" cy="95" rx="25" ry="15" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="50" ry="31" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="75" ry="47" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="100" ry="63" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="125" ry="79" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="150" ry="95" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="175" ry="111" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="200" ry="127" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="225" ry="143" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="250" ry="159" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="275" ry="175" transform="rotate(-30 1080 95)"/><ellipse cx="1080" cy="95" rx="300" ry="191" transform="rotate(-30 1080 95)"/></g>   <rect x="22" y="22" width="1156" height="1066" rx="23" fill="none" stroke="#cbd6c9"/>   <g font-family="IBM Plex Sans, Arial, DejaVu Sans, sans-serif">     <g transform="translate(390 72)" fill="none" stroke-width="3.8"><circle cx="-13" r="25" stroke="#416f99"/><circle cx="13" r="25" stroke="#a34828"/><circle r="4" fill="#222a2e" stroke="none"/></g>     <text x="440" y="90" font-size="57" font-weight="700" letter-spacing="-1.8" fill="#222a2e">Co<tspan fill="#416f99">Inquiry</tspan></text>     <text x="600" y="133" text-anchor="middle" fill="#222a2e" font-size="25">A Framework for Collaborative Human-Agent Inquiry</text>     <path d="M90 155H1110" stroke="#ccd2d0"/>     <rect x="252" y="177" width="332" height="158" rx="12" fill="#edf2f6" stroke="#9cb3c6" stroke-width="1.4"/>     <rect x="616" y="177" width="332" height="158" rx="12" fill="#f8efea" stroke="#caa897" stroke-width="1.4"/>     <g text-anchor="middle" fill="#222a2e">       <text x="418" y="211" font-size="24" font-weight="700">Researcher</text>       <text x="782" y="211" font-size="24" font-weight="700">Agent</text>       <text x="418" y="240" font-size="18"><tspan x="418">Intent and judgment</tspan><tspan x="418" dy="23">Domain knowledge</tspan><tspan x="418" dy="23">Values and decisions</tspan><tspan x="418" dy="23">Critical feedback</tspan></text>       <text x="782" y="240" font-size="18"><tspan x="782">Research and discovery</tspan><tspan x="782" dy="23">Computational analysis</tspan><tspan x="782" dy="23">Synthesis and modeling</tspan><tspan x="782" dy="23">Visualization</tspan></text>     </g>     <path d="M418 335V362H782V335 M600 362V395" stroke="#849497" stroke-width="1.6" fill="none"/>     <path d="M595 389L600 395L605 389" stroke="#849497" stroke-width="1.6" fill="none"/>   </g>   <g transform="translate(0 200)">   <circle cx="600" cy="495" r="263" fill="none" stroke="#97b1a1" stroke-width="1.5" stroke-dasharray="2 8" opacity=".75"/>   <g fill="none" stroke="#7d9e8d" stroke-width="1.65">     <path d="M600 495 L600 239"/>     <path d="M600 495 L937 355"/>     <path d="M600 495 L976 561"/>     <path d="M600 495 L789 756"/>     <path d="M600 495 L411 756"/>     <path d="M600 495 L224 561"/>     <path d="M600 495 L263 355"/>   </g>   <circle cx="600" cy="495" r="132" fill="#dbe9df" fill-opacity=".72" stroke="#9cbbad"/>   <circle cx="600" cy="495" r="117" fill="#164e46"/>   <g text-anchor="middle" font-family="IBM Plex Sans, Arial, DejaVu Sans, sans-serif">     <g transform="translate(600 440)" fill="none" stroke="#bfe1cd" stroke-width="1.6" stroke-linecap="round">       <circle r="13"/><circle r="4"/><path d="M0-18v6 M0 12v6 M-18 0h6 M12 0h6"/>     </g>     <text x="600" y="505" fill="#fffdf4" font-family="IBM Plex Sans, Arial, DejaVu Sans, sans-serif" font-size="49" font-weight="700" letter-spacing="-1">Purpose</text>     <text x="600" y="540" fill="#d3eadf" font-size="21">The question</text>   </g>   <g font-family="IBM Plex Sans, Arial, DejaVu Sans, sans-serif">     <g transform="translate(456 195)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fffefa" stroke="#b7c9be" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#e7f0e9"/>       <path transform="translate(43 44)" d="M-11 10V2 M-3 10V-5 M5 10V-1 M13 10V-12" fill="none" stroke="#2b6255" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Analysis</text>       <text x="81" y="63" fill="#526763" font-size="16">Investigate</text>     </g>     <g transform="translate(793 311)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fffefa" stroke="#b7c9be" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#e7f0e9"/>       <path transform="translate(43 44)" d="M0-13 11-9V0C11 6 6 10 0 13C-6 10-11 6-11 0V-9Z M-5 0l3 3 7-7" fill="none" stroke="#2b6255" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Veracity</text>       <text x="81" y="63" fill="#526763" font-size="16">Validate</text>     </g>     <g transform="translate(832 517)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fffefa" stroke="#b7c9be" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#e7f0e9"/>       <path transform="translate(43 44)" d="M-13-5v-7h7 M6-12h7v7 M13 5v7H6 M-6 12h-7V5 M-6 0h12 M0-6v12" fill="none" stroke="#2b6255" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Clarity</text>       <text x="81" y="63" fill="#526763" font-size="16">Encode visually</text>     </g>     <g transform="translate(645 712)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fffefa" stroke="#b7c9be" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#e7f0e9"/>       <path transform="translate(43 44)" d="M-13-8l8-4 10 4 8-4v21l-8 4-10-4-8 4Z M-5-12V9 M5-8v21" fill="none" stroke="#2b6255" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Context</text>       <text x="81" y="63" fill="#526763" font-size="16">Interpret</text>     </g>     <g transform="translate(267 712)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fffefa" stroke="#b7c9be" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#e7f0e9"/>       <path transform="translate(43 44)" d="M-12-10h24v17H0l-8 6V7h-4Z M-6-4H6 M-6 1h9" fill="none" stroke="#2b6255" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Narrative</text>       <text x="81" y="63" fill="#526763" font-size="16">Communicate</text>     </g>     <g transform="translate(80 517)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fff9f0" stroke="#cea67b" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#f5e1c8"/>       <path transform="translate(43 44)" d="M-12 9h5c7 0 6-17 14-17h5 M7-13l5 5-5 5 M-12 9H7 M7 4l5 5-5 5" fill="none" stroke="#925326" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Counterfactuals</text>       <text x="81" y="63" fill="#526763" font-size="16">Explore alternatives</text>     </g>     <g transform="translate(119 311)">       <rect y="4" width="288" height="88" rx="18" fill="#193e34" opacity=".065"/>       <rect width="288" height="88" rx="18" fill="#fffefa" stroke="#b7c9be" stroke-width="1.4"/>       <circle cx="43" cy="44" r="23" fill="#e7f0e9"/>       <path transform="translate(43 44)" d="M-10-4a11 11 0 1 1 0 10 M-11-11v8h8 M0-5v6l4 3" fill="none" stroke="#2b6255" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>       <text x="81" y="39" fill="#18342f" font-size="22" font-weight="700">Reflection</text>       <text x="81" y="63" fill="#526763" font-size="16">Challenge</text>     </g>   </g>   </g>   </svg>';
+var $=function(s,r){return (r||document).querySelector(s)},$$=function(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))};
+var esc=function(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})};
+var M=SPEC.meta,S=SPEC.summary,Q=SPEC.questions;
+var FACETS=['Answer','Evidence','Context','Anomalies & outliers','Uncertainty & data issues','Counterfactual','Challenge','What this changes','Follow-ups'];
+/* ---------- labels ---------- */
+var mains=Q.filter(function(q){return !q.parent}),order=[],labels={};
+mains.forEach(function(m,i){labels[m.id]='Q'+(i+1);order.push(m);Q.filter(function(c){return c.parent===m.id}).forEach(function(c,j){labels[c.id]='Q'+(i+1)+'.'+(j+1);order.push(c)})});
+var byId={};Q.forEach(function(q){byId[q.id]=q});
+/* ---------- charts ---------- */
+var INK='#222a2e',MUT='#59656a',ACC='#416f99',ATT='#a34828',SEC='#a6b4bd',LINE='#ccd2d0',GRID='#e0e3df',MID='#7e8e98',W=620,H=240;
+var col=function(c,hot){return hot?ATT:c==='sec'?SEC:c==='ink'?INK:c==='mid'?MID:ACC};
+var box=function(l,t,w,h,st,an,i){return '<i class="m '+(an||'')+'" style="left:'+l+'px;top:'+t+'px;width:'+Math.max(w,0)+'px;height:'+Math.max(h,0)+'px;--i:'+(i||0)+';'+(st||'')+'"></i>'};
+var tx=function(t,l,tp,st,af,i,cls){return '<div class="lab '+(af?'af ':'')+(cls||'')+'" style="left:'+l+'px;top:'+tp+'px;--i:'+(i||0)+';'+(st||'')+'">'+esc(t)+'</div>'};
+var an=function(a){return tx(a.t,a.x,a.y,'font-size:11px',1,8,'anno')};
+var wil=function(k,n){var z=1.96,p=k/n,d=1+z*z/n,m=(p+z*z/(2*n))/d,h=z*Math.sqrt(p*(1-p)/n+z*z/(4*n*n))/d;return [+(100*(m-h)).toFixed(1),+(100*(m+h)).toFixed(1)]};
+var B={
+hbars:function(o){var L=o.L||130,R=70,Tp=10,Bt=26,n=o.items.length,band=(H-Tp-Bt)/n,bh=Math.min(24,band*.62),h='';var X=function(v){return L+(v-(o.min||0))/(o.max-(o.min||0))*(W-L-R)};
+ (o.ticks||[]).forEach(function(t){h+=box(X(t),Tp-4,1,H-Tp-Bt+4,'border-left:1px solid '+(t===0?INK:GRID));h+=tx(t,X(t)-8,H-Bt+6)});
+ if(o.ref){h+=box(X(o.ref.v),Tp-4,0,H-Tp-Bt+4,'border-left:2px dashed '+INK,'af',6);h+=tx(o.ref.t,X(o.ref.v)+5,Tp-8,'color:'+INK+';font-weight:500',1,6)}
+ o.items.forEach(function(it,i){var cy=Tp+band*i+band/2;h+=box(X(0),cy-bh/2,X(it.v)-X(0),bh,it.hatch?'border-radius:0 3px 3px 0':'background:'+col(it.c,it.hot)+';border-radius:0 3px 3px 0',(it.hatch?'hatch ':'')+'ax',i);
+  h+=tx(it.l,4,cy-7,'width:'+(L-14)+'px;'+(it.hot?'color:'+ATT+';font-weight:600':''),0,0,'cat');h+=tx(it.vl!==undefined?it.vl:it.v,X(it.v)+7,cy-7,'color:'+(it.hot?ATT:INK)+';font-weight:600',1,i)});
+ (o.annos||[]).forEach(function(a){h+=an(a)});return h},
+pairs:function(o){var L=o.L||120,R=80,Tp=26,Bt=26,n=o.rows.length,band=(H-Tp-Bt)/n,bh=Math.min(16,band*.34),h='',u=o.unit||'';var X=function(v){return L+v/o.max*(W-L-R)};
+ (o.ticks||[]).forEach(function(t){h+=box(X(t),Tp-4,1,H-Tp-Bt+4,'border-left:1px solid '+(t===0?INK:GRID));h+=tx(t+u,X(t)-8,H-Bt+6)});
+ h+=tx('■ '+o.la,L,0,'color:'+ACC+';font-weight:600')+tx('■ '+o.lb,L+160,0,'color:'+MID+';font-weight:600');
+ o.rows.forEach(function(r,i){var cy=Tp+band*i+band/2;h+=box(X(0),cy-bh-1,X(r.a)-X(0),bh,'background:'+(r.hotA?ATT:ACC)+';border-radius:0 3px 3px 0','ax',i)+box(X(0),cy+1,X(r.b)-X(0),bh,'background:'+(r.hotB?ATT:SEC)+';border-radius:0 3px 3px 0','ax',i+1);
+  h+=tx(r.l,4,cy-7,'width:'+(L-14)+'px',0,0,'cat');h+=tx(r.a+u,X(r.a)+6,cy-bh-3,'color:'+(r.hotA?ATT:INK)+';font-weight:600;font-size:10px',1,i)+tx(r.b+u,X(r.b)+6,cy,'color:'+(r.hotB?ATT:MUT)+';font-weight:600;font-size:10px',1,i+1)});
+ (o.annos||[]).forEach(function(a){h+=an(a)});return h},
+vbars:function(o){var L=50,R=20,Tp=26,Bt=38,n=o.items.length,slot=(W-L-R)/n,bw=Math.min(92,slot*.58),h='',u=o.unit||'';var Y=function(v){return Tp+(o.max-v)/(o.max-(o.min||0))*(H-Tp-Bt)},z=Y(0);
+ (o.ticks||[]).forEach(function(t){h+=box(L-6,Y(t),W-L-R+6,1,'border-top:1px solid '+(t===0?INK:GRID));h+=tx(t+u,2,Y(t)-7)});
+ o.items.forEach(function(it,i){var cx=L+slot*i+slot/2,top=Y(it.v);h+=box(cx-bw/2,top,bw,z-top,it.hatch?'border-radius:3px 3px 0 0':'background:'+col(it.c,it.hot)+';border-radius:3px 3px 0 0',(it.hatch?'hatch ':'')+'ay',i);
+  h+=tx(it.vl!==undefined?it.vl:it.v+u,cx-40,top-19,'width:80px;text-align:center;font-size:12px;font-weight:600;color:'+(it.hot||it.hatch?ATT:INK),1,i);
+  h+=tx(it.l,cx-slot/2+4,H-Bt+7,'width:'+(slot-8)+'px;text-align:center;white-space:normal;line-height:1.25;font-family:var(--sans);font-size:11px;color:'+INK,0,0)});
+ (o.annos||[]).forEach(function(a){h+=an(a)});return h},
+range:function(o){var L=o.L||130,R=40,Tp=12,Bt=26,n=o.items.length,band=(H-Tp-Bt)/n,h='';var X=function(v){return L+(v-o.min)/(o.max-o.min)*(W-L-R)};
+ [0,25,50,75,100].filter(function(t){return t>=o.min&&t<=o.max}).forEach(function(t){h+=box(X(t),Tp-4,1,H-Tp-Bt+4,'border-left:1px solid '+GRID);h+=tx(t+'%',X(t)-10,H-Bt+6)});
+ o.items.forEach(function(it,i){var cy=Tp+band*i+band/2,ci=it.ci||wil(it.k,it.n),p=it.p!==undefined?it.p:+(100*it.k/it.n).toFixed(1);
+  h+=box(X(ci[0]),cy-1.5,X(ci[1])-X(ci[0]),3,'background:'+(it.hot?ATT:MID)+';border-radius:2px','ac',i)+box(X(p)-6,cy-6,12,12,'border-radius:50%;background:'+(it.hot?ATT:ACC),'af',i);
+  h+=tx(it.l,4,cy-7,'width:'+(L-14)+'px;'+(it.hot?'color:'+ATT+';font-weight:600':''),0,0,'cat');
+  h+=tx(o.showCI===false?p+'%':p+'% ['+ci[0]+'–'+ci[1]+'] n='+(it.n||''),o.showCI===false?X(p)+10:X(ci[1])+8,cy-7,'font-size:10px;font-weight:600;color:'+(it.hot?ATT:INK),1,i)});
+ (o.annos||[]).forEach(function(a){h+=an(a)});return h},
+lines:function(o){var L=50,R=120,Tp=18,Bt=32,n=o.xl.length,h='';var X=function(i){return L+i*(W-L-R)/(n-1)},Y=function(v){return Tp+(o.max-v)/(o.max-o.min)*(H-Tp-Bt)};
+ o.ticks.forEach(function(t){h+=box(L-6,Y(t),W-L-R+6,1,'border-top:1px solid '+GRID);h+=tx(t+'%',2,Y(t)-7)});
+ o.xl.forEach(function(l,i){h+=tx(l,X(i)-20,H-Bt+8,'width:40px;text-align:center')});
+ o.series.forEach(function(s,si){var c=col(s.c,s.hot);
+  for(var i=0;i<n-1;i++){var x1=X(i),y1=Y(s.v[i]),x2=X(i+1),y2=Y(s.v[i+1]);h+='<i class="m as" style="left:'+x1+'px;top:'+(y1-1.5)+'px;width:'+Math.hypot(x2-x1,y2-y1)+'px;height:3px;--r:'+Math.atan2(y2-y1,x2-x1)+'rad;--i:'+(si*3+i)+';background:'+(s.dash?'repeating-linear-gradient(90deg,'+c+' 0 6px,transparent 6px 10px)':c)+'"></i>'}
+  s.v.forEach(function(v,i){h+=box(X(i)-4,Y(v)-4,8,8,'border-radius:50%;background:'+c,'af',si*3+i)});
+  h+=tx(s.name+' '+s.v[n-1]+'%',X(n-1)+10,Y(s.v[n-1])-7+(s.dy||0),'font-weight:600;color:'+c,1,si*3+3)});
+ (o.annos||[]).forEach(function(a){h+=an(a)});return h},
+box:function(o){var L=96,R=50,Tp=18,Bt=30,n=o.items.length,band=(H-Tp-Bt)/n,bh=Math.min(26,band*.5),h='';var sc=function(v){return o.sqrt?Math.sqrt(v):v},X=function(v){return L+(sc(v)-sc(o.min))/(sc(o.max)-sc(o.min))*(W-L-R)};
+ o.ticks.forEach(function(t){h+=box(X(t),Tp-4,1,H-Tp-Bt+4,'border-left:1px solid '+GRID);h+=tx((o.pre||'')+t,X(t)-10,H-Bt+6)});
+ o.items.forEach(function(it,i){var cy=Tp+band*i+band/2,q=it.q,mid=X(q[2]);
+  h+=box(X(q[0]),cy-1,X(q[4])-X(q[0]),2,'background:'+MID,'ac',i)+box(X(q[1]),cy-bh/2,X(q[3])-X(q[1]),bh,'background:#dfe6ec;border:1px solid '+ACC+';border-radius:3px','ac',i)+box(mid-1,cy-bh/2,3,bh,'background:'+INK,'af',i);
+  h+=tx(it.l,4,cy-7,'width:'+(L-14)+'px',0,0,'cat');h+=tx((o.pre||'')+q[2],mid-10,cy-bh/2-16,'font-weight:600;color:'+INK,1,i);
+  (it.marks||[]).forEach(function(k,j){h+=box(X(k.v)-6,cy-6,12,12,'border-radius:50%;background:'+ATT+';border:2px solid #fff','af',i+j+2);h+=tx(k.t,X(k.v)+(k.left?-8:8),cy+9,'font-weight:600;color:'+ATT+(k.left?';transform:translateX(-100%)':''),1,i+j+2)})});
+ (o.annos||[]).forEach(function(a){h+=an(a)});return h}};
+/* ---------- grade helpers ---------- */
+var comp={};S.quality.columns.forEach(function(c){comp[c.n]=c.p});
+var gradeOf=function(sc){var m=Math.min.apply(null,sc.map(function(c){return comp[c]===undefined?100:comp[c]}));var w=sc.filter(function(c){return comp[c]===m})[0];return {l:m>=95?'A':m>=85?'B':m>=70?'C':'D',m:m,w:w}};
+var FWMINI='<svg width="56" height="56" viewBox="0 0 64 64" aria-hidden="true" style="flex-shrink:0"><circle cx="32" cy="32" r="22" fill="none" stroke="#a6b4bd" stroke-width="1" stroke-dasharray="2 3"/><g stroke="#a6b4bd" stroke-width="1"><line x1="32" y1="32" x2="32.0" y2="10.0"/><line x1="32" y1="32" x2="49.2" y2="18.3"/><line x1="32" y1="32" x2="53.4" y2="36.9"/><line x1="32" y1="32" x2="41.5" y2="51.8"/><line x1="32" y1="32" x2="22.5" y2="51.8"/><line x1="32" y1="32" x2="10.6" y2="36.9"/><line x1="32" y1="32" x2="14.8" y2="18.3"/></g><circle cx="32.0" cy="10.0" r="4.2" fill="#faf9f4" stroke="#416f99" stroke-width="1.6"/><circle cx="49.2" cy="18.3" r="4.2" fill="#faf9f4" stroke="#416f99" stroke-width="1.6"/><circle cx="53.4" cy="36.9" r="4.2" fill="#faf9f4" stroke="#416f99" stroke-width="1.6"/><circle cx="41.5" cy="51.8" r="4.2" fill="#faf9f4" stroke="#416f99" stroke-width="1.6"/><circle cx="22.5" cy="51.8" r="4.2" fill="#faf9f4" stroke="#416f99" stroke-width="1.6"/><circle cx="10.6" cy="36.9" r="4.2" fill="#faf9f4" stroke="#a34828" stroke-width="1.6"/><circle cx="14.8" cy="18.3" r="4.2" fill="#faf9f4" stroke="#416f99" stroke-width="1.6"/><circle cx="32" cy="32" r="9" fill="#0f4c3a"/></svg>';
+/* ---------- markup ---------- */
+var chipHtml=function(cs){return (cs||[]).map(function(c){return '<span class="c '+(c.kind||'n')+'">'+esc(c.t)+'</span>'}).join('')};
+function cardHtml(v,kids){
+ if(v.kind==='chart')return '<div class="ct">'+esc(v.title)+'</div><div class="cw"><div class="cv">'+B[v.type](v.o)+'</div></div>'+(v.caption?'<div class="cap">'+esc(v.caption)+'</div>':'');
+ if(v.kind==='take')return '<div class="eyebrow">NUMBERS TO CARRY FORWARD</div><div class="take">'+v.tiles.map(function(t){return '<div><b>'+esc(t.v)+'</b><small>'+esc(t.l)+'</small></div>'}).join('')+'</div>';
+ if(v.kind==='follow')return '<div class="eyebrow">FOLLOW-ON QUESTIONS, ALREADY ANSWERED</div><div class="fl">'+kids.map(function(k){return '<button data-go="'+esc(k.id)+'"><b>'+labels[k.id]+'</b><span>'+esc(k.text)+'</span><em>Read ↓</em></button>'}).join('')+'</div>';
+ if(v.kind==='notes')return '<div class="eyebrow">'+esc(v.title)+'</div>'+v.items.map(function(t){return '<div class="note">'+esc(t)+'</div>'}).join('');
+ return ''}
+function textHtml(b){return '<div class="facet"><i></i>'+esc(b.facet)+'</div><h3>'+esc(b.head)+'</h3><p>'+esc(b.text)+'</p><div class="chips">'+chipHtml(b.chips)+'</div>'}
+function beatHtml(q,b,i,kids){return '<div class="beat" data-beat="'+esc(q.id+'-'+i)+'"><div class="tx">'+textHtml(b)+'</div><div class="cd">'+cardHtml(b.visual||{},kids)+'</div></div>'}
+function pinHtml(q,items,kids){
+ return '<div class="pin-only pgrid" data-pgrid><div class="prail"><div class="pstage">'+items.map(function(b,i){return '<div class="pcard'+(i===0?' act':'')+'">'+cardHtml(b.visual||{},kids)+'</div>'}).join('')+'</div></div><div class="ptexts">'+items.map(function(b,i){return '<div class="pb'+(i===0?' act':'')+'" data-pb>'+textHtml(b)+'</div>'}).join('')+'</div></div>'}
+function gradeHtml(q){var g=gradeOf(q.scope),att=g.l!=='A';
+ var rows=q.scope.map(function(c){var v=comp[c]===undefined?100:comp[c],weak=att&&c===g.w;return '<div class="gr'+(weak?' lo':'')+'"><span>'+esc(c)+'</span><u><i style="width:'+v+'%"></i></u><em>'+v+'%</em></div>'}).join('');
+ var wk=q.scope.length>1?g.w+' is the weakest at '+g.m+'%, so it sets the grade.':g.w+' is the only column used, at '+g.m+'% complete.';
+ var sc=['A ≥ 95%','B ≥ 85%','C ≥ 70%','D < 70%'].map(function(t){var on=t.charAt(0)===g.l;return '<span'+(on?' class="cur'+(att?' att':'')+'"':'')+'>'+t+'</span>'}).join('');
+ var nt=g.l>='C'?'Below B, so this answer needed approval before it was written. It was approved with the gap stated, not filled in.':g.l==='B'?'Some values are missing. No approval needed, but read the numbers with that gap in mind.':'No approval needed. Missing values here are too few to change the answer.';
+ return '<div class="t1"><span>WHY GRADE '+g.l+'</span><button class="xb" data-gpx aria-label="Close">×</button></div><div class="rule">A question is graded by the least complete column it uses.</div>'+rows+'<div class="wk">'+esc(wk)+'</div><div class="sc">'+sc+'</div><div class="nt">'+nt+'</div>'}
+function questionHtml(q){var sub=!!q.parent,g=gradeOf(q.scope),lbl=labels[q.id],kids=Q.filter(function(c){return c.parent===q.id});
+ var items=q.beats.slice(0,8).slice();
+ items.push(kids.length?{facet:FACETS[8],head:'This question leads to '+kids.length+(kids.length>1?' follow-ons.':' follow-on.'),text:'Each is already analysed, with the same nine parts, and sits just below.',visual:{kind:'follow'}}:{facet:'Open threads',head:'What this question leaves open.',text:'Limits of what the data can say here, and where a reader could push next.',visual:{kind:'notes',title:'OPEN THREADS',items:q.open||[]}});
+ var beats=items.map(function(b,i){return beatHtml(q,b,i,kids)});
+ var gtxt='Grade '+g.l+(g.l>='B'?' · '+g.w+' '+g.m+'% complete'+(g.l>='C'?' · approved':''):'');
+ return '<section class="q'+(sub?' sub fold':'')+'" id="q-'+esc(q.id)+'" data-q="'+esc(q.id)+'">'
+  +'<div class="head"><div style="display:flex;align-items:center;gap:12px"><span class="kick" style="font-size:12px;letter-spacing:.1em">'+(sub?'FOLLOW-ON '+lbl+' · TO '+labels[q.parent]:'QUESTION '+lbl)+'</span><button class="tg" data-tog="'+esc(q.id)+'" aria-expanded="'+(sub?'false':'true')+'"><span class="tgo">Collapse ↑</span><span class="tgc">Read the analysis ↓</span></button></div><h2>'+esc(q.text)+'</h2>'
+  +'<div class="ans"><small>SHORT ANSWER</small><div>'+esc(q.answer)+'</div></div><div class="tags"><span class="tag">'+esc(q.scope.join(' · '))+'</span><span class="tag g'+(g.l==='B'?' warn':g.l>='C'?' warn strong':'')+'">'+esc(gtxt)+'</span></div></div><div class="rest"><div class="flow-only">'+beats.join('')+'</div>'+pinHtml(q,items,kids)+'</div></section>'}
+function summaryHtml(){var f=S.frame,cols=f.cols||'48px 72px 56px minmax(0,1fr) 70px 54px 76px 70px';
+ var df='<div class="df" style="grid-template-columns:'+cols+'">'+f.columns.map(function(c){return '<span class="h">'+esc(c)+'</span>'}).join('')+f.rows.map(function(r){return r.map(function(v,k){return v===null?'<span class="miss">missing</span>':'<span class="'+(k===3?'n':'')+(k===1&&v===1?' one':'')+'">'+esc(v)+'</span>'}).join('')}).join('')+'</div>';
+ var mx=function(rows){return Math.max.apply(null,rows.map(function(r){return r.v}))};
+ var minis=S.minis.map(function(m){var M2=mx(m.rows);return '<div class="card mini"><div class="t">'+esc(m.title)+'</div><div class="s">'+esc(m.sub)+'</div>'+m.rows.map(function(r){return '<div class="hb'+(r.hot?' hot':'')+'"><div><span>'+esc(r.l)+'</span><em>'+esc(r.v)+'</em></div><u><i style="--w:'+(100*r.v/M2)+'%"></i></u></div>'}).join('')+'</div>'}).join('');
+ var hmax=Math.max.apply(null,S.hist.bins.map(function(b){return b.v}));
+ var hist='<div class="card mini"><div class="t">'+esc(S.hist.title)+'</div><div class="s">'+esc(S.hist.sub)+'</div><div class="hist">'+S.hist.bins.map(function(b){return '<div><em>'+b.v+'</em><i style="--h:'+Math.round(b.v/hmax*84)+'px"></i></div>'}).join('')+'</div><div class="hl">'+S.hist.bins.map(function(b){return '<span>'+esc(b.l)+'</span>'}).join('')+'</div>'+(S.hist.note?'<div style="font-size:11px;color:'+ATT+';font-weight:600;margin-top:8px">'+esc(S.hist.note)+'</div>':'')+'</div>';
+ var qc=S.quality.columns.map(function(c){return '<div class="qrow '+(c.p<85?'lo':c.p<95?'mid':'')+'"><code>'+esc(c.n)+'</code><u><i style="--w:'+c.p+'%"></i></u><span>'+c.p+'%</span></div>'}).join('');
+ var ck=S.quality.checks,gt='<div class="gt" style="grid-template-columns:76px repeat(4,minmax(0,1fr)) 36px"><span></span><span class="m2">Complete</span><span class="m2">Valid</span><span class="m2">Unique</span><span class="m2">Fresh</span><span class="m2">Grade</span>'+ck.map(function(r){return '<b>'+esc(r.label)+'</b><span>'+r.complete+'</span><span>'+r.valid+'</span><span>'+r.unique+'</span><span>'+esc(r.fresh)+'</span><b style="color:'+(r.grade>='C'?ATT:ACC)+'">'+esc(r.grade)+'</b>'}).join('')+'</div>';
+ var cl='<div class="cl">'+S.cleaning.rows.map(function(r){return '<b>'+esc(r.a)+'</b><span class="n">'+esc(r.n)+'</span><span class="'+(r.semantic?'sem':'')+'">'+esc(r.t)+'</span>'}).join('')+'</div>';
+ return '<div id="data" data-q="data"><div id="datab"><div class="dh"><span class="kick" style="font-size:12px;letter-spacing:.1em">THE DATASET</span><h2>'+esc(S.headline)+'</h2><p>'+esc(S.lead)+'</p></div>'
+  +'<div class="card" style="overflow:hidden"><div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap"><span class="mono" style="font-size:11px;letter-spacing:.1em;color:'+MUT+'">'+esc(f.note)+'</span><span class="mono" style="font-size:11px;color:'+MUT+'">'+esc(f.grain)+'</span></div><div style="margin-top:10px">'+df+'</div>'
+  +'<div class="split" style="--w:'+S.split.pct+'%"><i class="y">'+esc(S.split.yes)+'</i><i class="n">'+esc(S.split.no)+'</i></div></div>'
+  +'<div class="grid4">'+minis+hist+'</div>'
+  +'<div class="grid2"><div class="card p"><div style="display:flex;justify-content:space-between;align-items:center"><div style="font-size:16px;font-weight:700">Data quality</div><span class="pillw">whole file · Grade '+esc(S.quality.grade)+'</span></div><div class="fine" style="margin:4px 0 12px">'+esc(S.quality.blurb)+'</div>'+qc+gt+'</div>'
+  +'<div class="card p" style="display:flex;flex-direction:column;gap:10px"><div style="font-size:16px;font-weight:700">Cleaning log</div>'+cl+'<div class="fine">'+esc(S.cleaning.found_by)+'</div><div style="font-size:14px;font-weight:600;margin-top:4px">Known gaps</div><div class="fine" style="line-height:1.55">'+esc(S.gaps)+'</div>'+(S.demo_note?'<div class="demo" style="margin-top:auto">'+esc(S.demo_note)+'</div>':'')+'</div></div></div></div>'}
+/* ---------- page ---------- */
+var letters=order.map(function(q){return gradeOf(q.scope).l}).sort(),gr=letters[0]===letters[letters.length-1]?letters[0]:letters[0]+'–'+letters[letters.length-1];
+var chips='<span>Jump to</span><button class="chip" data-go="data"><b>Data</b> '+esc(S.headline)+'</button>'+order.map(function(q){return '<button class="chip'+(q.parent?' sub':'')+'" data-go="'+esc(q.id)+'"><b>'+labels[q.id]+'</b> '+esc(q.text)+'</button>'}).join('')+'<button class="chip alltg" data-all>Collapse all ↑</button>';
+var stats=(SPEC.stats||[]).map(function(s){return '<div class="tile"><b>'+esc(s.v)+'</b><small>'+esc(s.l)+'</small></div>'}).join('')+'<div class="tile"><b>'+order.length+'</b><small>questions · '+mains.length+' main</small></div><button class="tile dash" data-go="data"><b>'+esc(S.quality.grade)+' → '+gr+'</b><small>dataset grade → question grades · see data summary</small></button><button class="tile fwt" data-about aria-label="About the CoInquiry framework">'+FWMINI+'<span><span class="eb">BUILT ON</span><span class="tt">The CoInquiry framework</span><span class="go" style="font-size:12px">Purpose, researcher and agent · how it works →</span></span></button>';
+var ABOUT=SPEC.about||{subtitle:'A Framework for Collaborative Human-Agent Inquiry',description:'A purpose-centered, iterative methodology for collaborative investigation. Researcher and Agent contribute complementary capabilities to Analysis and the entire inquiry.',why:'Dashboards are exploratory visual analysis tools: they leave it to the reader to find the insights. Agentic data analysis has the opposite problem. It is too open-ended and unstructured to trust or compare. CoInquiry starts from targeted questions instead. Each question is analysed, validated and graded, then told in one standard visual storytelling structure, so the answer, its evidence, its limits and what to ask next are always in the same place.',principles:[['Purpose','The question'],['Analysis','Investigate'],['Veracity','Validate'],['Clarity','Encode visually'],['Context','Interpret'],['Narrative','Communicate'],['Counterfactuals','Explore alternatives'],['Reflection','Challenge']],attribution:'Framework by Sid Thakur, Ph.D.',links:[['linkedin.com/in/sidhartht ↗','https://www.linkedin.com/in/sidhartht/']]};
+var logoSm=LOGO.replace('<svg ','<svg width="51" height="32" style="display:block;flex-shrink:0" '),logoXs=LOGO.replace('<svg ','<svg width="38" height="24" style="display:block;flex-shrink:0" ');
+$('#app').innerHTML=
+ '<header id="top"><button class="brand" data-top aria-label="Back to top">'+logoSm+'<span><b>Co<i>Inquiry</i></b><small>TARGETED DATA INQUIRY</small></span></button><button class="info" id="infoBtn" aria-label="About CoInquiry" aria-expanded="false">i</button><div id="now">Now reading <b>the introduction</b></div><div class="seg"><button id="mScroll" aria-pressed="true" title="Sections reveal as you scroll, one beat at a time"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h8"/><path d="M2 8h8" opacity=".55"/><path d="M2 13h8" opacity=".25"/><path d="M13 3v9"/><path d="M11 10l2 2.4 2-2.4"/></svg><span class="lg">Scroll story</span><span class="sh">Scroll</span></button><button id="mPin" aria-pressed="false" title="Chart stays centred while the text beside it scrolls"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 4h4M1.5 8h4M1.5 12h4" opacity=".7"/><rect x="8" y="3" width="6.5" height="10" rx="1.4"/><path d="M10 11V9M12.2 11V6.5"/></svg><span class="lg">Pinned chart</span><span class="sh">Pinned</span></button><button id="mFull" aria-pressed="false" title="Everything laid out at once, no scroll effects"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="3" rx="1"/><rect x="2" y="7" width="12" height="3" rx="1"/><rect x="2" y="11.5" width="12" height="2.5" rx="1"/></svg><span class="lg">Full story</span><span class="sh">Full</span></button></div><button class="pill" id="trailBtn"><span style="display:flex;flex-direction:column;gap:3px"><i style="width:14px;height:2px;background:'+INK+'"></i><i style="width:10px;height:2px;background:'+INK+';margin-left:4px"></i><i style="width:10px;height:2px;background:'+INK+';margin-left:4px"></i></span><span class="lg">Trail</span></button><button class="pill cta" data-dl aria-label="Download page">↓<span class="lg">Download page</span></button></header>'
+ +'<div id="bar"><div class="in"><span class="k"></span><span class="t"></span><span class="r"></span><button class="gb" data-gb aria-expanded="false" aria-label="What contributed to this grade"><span></span><i>i</i></button></div><div class="pg"><i></i></div></div><div id="gp" role="dialog" aria-label="How this grade was worked out"></div>'
+ +'<nav id="mtrail" aria-label="Where you are"><div class="lbl">WHERE YOU ARE</div><button data-go="data" data-m="data"><b>Data</b><span>'+esc(S.headline)+'</span></button>'+order.map(function(q){var l=gradeOf(q.scope).l;return '<button class="'+(q.parent?'ch':'')+(l!=='A'?' flag':'')+'" data-go="'+esc(q.id)+'" data-m="'+esc(q.id)+'"><b>'+(q.parent?'↳ ':'')+labels[q.id]+(l!=='A'?' ● '+l:'')+'</b><span>'+esc(q.text)+'</span></button>'}).join('')+'</nav>'
+ +'<section id="hero"><div class="img"'+(HERO?' style="background-image:url('+HERO+')"':'')+'></div><div class="wrap"><div class="panel"><div class="kick">'+esc(M.kicker)+'</div><h1>'+esc(M.title)+'</h1><p class="lede">'+esc(M.lede)+' '+order.length+' questions, all analysed before this page was assembled.</p><div class="acts"><button class="btn" data-go="data">Start reading ↓</button><button class="btn alt" data-dl>↓ Download this page</button><span>One self-contained file. Opens anywhere, no agent needed.</span></div><div class="tiles">'+stats+'</div></div></div></section>'
+ +'<nav id="jump" aria-label="Jump to"><div class="wrap">'+chips+'</div></nav>'
+ +'<main><div class="wrap">'+summaryHtml()+order.map(questionHtml).join('')+'<div class="end"><div><div style="font-size:20px;font-weight:700">End of the story</div><div style="font-size:14px;color:'+MUT+';margin-top:4px">This page is fixed. Download it to keep it, share it, or open it offline.</div></div><button class="pill cta" data-dl style="min-height:46px;border-radius:23px;padding:0 22px;font-size:14px">↓ Download page</button></div></div></main>'
+ +'<footer><div class="wrap"><div class="b">'+logoXs+'<span style="font-size:14px;font-weight:700;color:'+INK+'">Co<i>Inquiry</i></span><span>Targeted inquiry, narrated from data</span></div><div style="font-size:13px;color:'+MUT+'">© '+esc(M.year)+' '+esc(M.author)+(M.footer_note?' · '+esc(M.footer_note):'')+'</div></div></footer>'
+ +'<aside id="trail" aria-label="Question trail"><div style="display:flex;justify-content:space-between;align-items:center"><div class="mono" style="font-size:11px;letter-spacing:.12em;color:'+MUT+'">QUESTION TRAIL</div><button class="xb" id="trailX" aria-label="Close trail">×</button></div><div class="fine" style="margin:8px 0 14px">Jump to any question. The dataset node goes to the data summary.</div><div class="list"><button class="node" data-go="data" data-n="data"><small><span>DATASET · ROOT</span><span>grade '+esc(S.quality.grade)+' → scoped</span></small><span>'+esc(M.dataset)+'</span></button>'+order.map(function(q){var g=gradeOf(q.scope).l;return '<button class="node'+(q.parent?' sub':'')+'" data-go="'+esc(q.id)+'" data-n="'+esc(q.id)+'"><small><span>'+labels[q.id]+'</span><span>'+(g>='C'?'grade '+g:'answered')+'</span></small><span>'+esc(q.text)+'</span></button>'}).join('')+'</div></aside>'
+ +'<div id="about" role="dialog" aria-label="About CoInquiry"><div class="abg"><div class="fw">'+FW+'</div><div><div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px"><div><div class="mono" style="font-size:11px;letter-spacing:.12em;color:'+MUT+'">ABOUT</div><div style="font-size:22px;font-weight:700;letter-spacing:-.02em;margin-top:2px">Co<span style="color:'+ACC+'">Inquiry</span></div><div style="font-size:13px;color:'+MUT+';margin-top:2px">'+esc(ABOUT.subtitle)+'</div></div><button class="xb" id="aboutX" aria-label="Close about" style="width:32px;height:32px;flex-shrink:0">×</button></div><p style="margin-top:12px;font-size:13px;line-height:1.55;color:#343d41">'+esc(ABOUT.description)+'</p>'+(ABOUT.why?'<p style="margin-top:10px;font-size:13px;line-height:1.55;color:#343d41"><b>Why it exists.</b> '+esc(ABOUT.why)+'</p>':'')+'<dl>'+ABOUT.principles.map(function(p){return '<dt>'+esc(p[0])+'</dt><dd>'+esc(p[1])+'</dd>'}).join('')+'</dl><p style="margin-top:12px;font-size:11px;color:'+MUT+';line-height:1.5">'+esc(ABOUT.attribution)+'</p>'+(ABOUT.links||[]).map(function(l){return '<p style="margin-top:4px"><a class="al" href="'+esc(l[1])+'" target="_blank" rel="noopener noreferrer">'+esc(l[0])+'</a></p>'}).join('')+'</div></div></div>';
+/* ---------- behaviour ---------- */
+var body=document.body,bar=$('#bar'),now=$('#now b'),pg=$('#bar .pg i'),gp=$('#gp'),gb=$('#bar .gb'),mt=$('#mtrail'),stuckNow='',ticking=false;
+var info={data:{k:'THE DATASET',t:S.headline,r:S.frame.note.replace(/^DATA FRAME · /,'').toLowerCase()}};
+order.forEach(function(q){info[q.id]={k:(q.parent?labels[q.id]+' · FOLLOW-ON':'QUESTION '+labels[q.id]),t:q.text,r:'Grade '+gradeOf(q.scope).l,g:gradeOf(q.scope).l}});
+function scale(){$$('.cw').forEach(function(w){var z=Math.min(1,(w.clientWidth||W)/W);w.firstChild.style.zoom=z===1?'':z})}
+function frame(){ticking=false;pinFrame();var top=56+70,stuck='',act='';
+ $$('main [data-q]').forEach(function(n){if(!n.offsetHeight)return;var r=n.getBoundingClientRect();if(r.top<=top&&r.bottom>66)stuck=n.getAttribute('data-q');if(r.top<window.innerHeight*.4+56)act=n.getAttribute('data-q')});
+ if(stuck&&info[stuck]){bar.classList.add('on');$('.k',bar).textContent=info[stuck].k;$('.t',bar).textContent=info[stuck].t;$('.r',bar).textContent=info[stuck].r;var gl=info[stuck].g;bar.classList.toggle('g',!!gl);if(gl){gb.firstChild.textContent='Grade '+gl+' ';gb.className='gb'+(gl==='B'?' b':gl>='C'?' cd':'')}if(stuck!==stuckNow){stuckNow=stuck;gpOpen(false);if(gl)gp.innerHTML=gradeHtml(byId[stuck])}}else{bar.classList.remove('on');if(stuckNow){stuckNow='';gpOpen(false)}}
+ mt.classList.toggle('on',!!(stuck&&info[stuck]));
+ now.textContent=act==='data'?'the data summary':act&&byId[act]?labels[act]+' · '+byId[act].text:'the introduction';
+ var max=document.documentElement.scrollHeight-window.innerHeight;pg.style.width=(max>0?Math.min(100,Math.max(0,scrollY/max*100)):0)+'%';
+ $$('#jump .chip').forEach(function(c){c.classList.toggle('cur',c.getAttribute('data-go')===act)});$$('.node').forEach(function(c){c.classList.toggle('cur',c.getAttribute('data-n')===act)});$$('#mtrail button').forEach(function(c){c.classList.toggle('cur',c.getAttribute('data-m')===act)})}
+function pinFrame(){if(!body.classList.contains('pin'))return;$$('.pgrid').forEach(function(g){var bs=$$('.pb',g),cs=$$('.pcard',g),ai=0;bs.forEach(function(b,i){if(b.getBoundingClientRect().top<innerHeight*.5)ai=i});bs.forEach(function(b,i){b.classList.toggle('act',i===ai)});cs.forEach(function(c,i){c.classList.toggle('act',i===ai)})})}
+function tick(){if(!ticking){ticking=true;requestAnimationFrame(frame)}}
+addEventListener('scroll',tick,{passive:true});addEventListener('resize',function(){scale();tick()});sync();scale();frame();
+var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('on');io.unobserve(e.target)}})},{rootMargin:'0px 0px -10% 0px'});
+$$('.beat,#datab').forEach(function(n){io.observe(n)});
+function sync(){Q.forEach(function(q){if(q.parent){document.getElementById('q-'+q.id).classList.toggle('hid',document.getElementById('q-'+q.parent).classList.contains('fold'))}});
+ var any=mains.some(function(m){return !document.getElementById('q-'+m.id).classList.contains('fold')});var a=$('[data-all]');if(a)a.textContent=any?'Collapse all ↑':'Expand all ↓';
+ $$('[data-tog]').forEach(function(b){b.setAttribute('aria-expanded',String(!document.getElementById('q-'+b.getAttribute('data-tog')).classList.contains('fold')))});setTimeout(scale,30);setTimeout(tick,260)}
+function toggleAll(){var any=mains.some(function(m){return !document.getElementById('q-'+m.id).classList.contains('fold')});Q.forEach(function(q){document.getElementById('q-'+q.id).classList.toggle('fold',any)});sync()}
+function gpOpen(o){gp.classList.toggle('open',o);gb.setAttribute('aria-expanded',String(o))}
+function go(id){var el=id==='data'?$('#data'):document.getElementById('q-'+id);if(!el)return;var q=byId[id];if(q&&q.parent){document.getElementById('q-'+q.parent).classList.remove('fold');el.classList.remove('fold');sync()}el.scrollIntoView({behavior:'smooth',block:'start'});setTimeout(tick,600)}
+function toast(t){var e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(toast.t);toast.t=setTimeout(function(){e.classList.remove('on')},3200)}
+function download(){try{var c=document.documentElement.cloneNode(true);c.querySelector('#app').innerHTML='';var t=c.querySelector('#toast');if(t)t.textContent='';c.querySelector('body').className='';var blob=new Blob(['<!doctype html>\n'+c.outerHTML],{type:'text/html'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=M.page_file||'coinquiry-story.html';document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(a.href)},2000)}catch(e){toast('Download failed. Use your browser’s Save Page As.')}}
+function setMode(m){body.classList.toggle('full',m==='full');body.classList.toggle('pin',m==='pin');setTimeout(scale,30);$('#mScroll').setAttribute('aria-pressed',String(m==='scroll'));$('#mPin').setAttribute('aria-pressed',String(m==='pin'));$('#mFull').setAttribute('aria-pressed',String(m==='full'));scrollTo({top:0});setTimeout(tick,50)}
+function panel(id,btn,open){var p=$(id);p.classList.toggle('open',open);if(btn)btn.setAttribute('aria-expanded',String(open))}
+document.addEventListener('click',function(e){var t=e.target.closest('button');if(!t)return;
+ if(t.hasAttribute('data-go')){go(t.getAttribute('data-go'));panel('#trail',null,false)}
+ else if(t.hasAttribute('data-tog')){document.getElementById('q-'+t.getAttribute('data-tog')).classList.toggle('fold');sync()}
+ else if(t.hasAttribute('data-all'))toggleAll();
+ else if(t.hasAttribute('data-gb'))gpOpen(!gp.classList.contains('open'));else if(t.hasAttribute('data-gpx'))gpOpen(false);
+ else if(t.hasAttribute('data-about'))panel('#about',$('#infoBtn'),true);
+ else if(t.hasAttribute('data-dl'))download();
+ else if(t.hasAttribute('data-top'))scrollTo({top:0,behavior:'smooth'});
+ else if(t.id==='mScroll')setMode('scroll');else if(t.id==='mPin')setMode('pin');else if(t.id==='mFull')setMode('full');
+ else if(t.id==='trailBtn')panel('#trail',null,!$('#trail').classList.contains('open'));else if(t.id==='trailX')panel('#trail',null,false);
+ else if(t.id==='infoBtn')panel('#about',t,!$('#about').classList.contains('open'));else if(t.id==='aboutX')panel('#about',$('#infoBtn'),false);
+ setTimeout(scale,30)});
+document.addEventListener('keydown',function(e){if(e.key==='Escape'){gpOpen(false);panel('#trail',null,false);panel('#about',$('#infoBtn'),false)}});
+document.addEventListener('mousedown',function(e){if(gp.classList.contains('open')&&!gp.contains(e.target)&&!e.target.closest('.gb'))gpOpen(false);var a=$('#about');if(a.classList.contains('open')&&!a.contains(e.target)&&e.target.id!=='infoBtn'&&!e.target.closest('[data-about]'))panel('#about',$('#infoBtn'),false)});
+})();
+</script>
+
+
+</body></html>
